@@ -1,0 +1,993 @@
+namespace backlog_blood.mcp_server
+
+// Line-delimited JSON-RPC 2.0 MCP stdio server for Backlog.md.
+// Implements initialize, ping, tools/list, tools/call, resources/list,
+// resources/read, and prompts/list with zero startup overhead.
+
+priv fn json_id_raw(line: str) -> str {
+    let bytes = std.bytes.of_str(line)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let id_c = try { cur.field("id")? } catch { _ => return "null" }
+    if (try { id_c.as_u64()? }) is .Ok(n) {
+        return std.text.show(n)
+    }
+    if (try { id_c.as_str()? }) is .Ok(s) {
+        let out = std.bytes.Bytes.new()
+        backlog_blood.analysis.json_escape_into(mut out, s)
+        return (try { out.to_str()? } catch { _ => "null" })
+    }
+    "null"
+}
+
+priv fn json_str_field(json_str: str, key: str) -> Option<str> {
+    let bytes = std.bytes.of_str(json_str)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let f = try { cur.field(key)? } catch { _ => return .None }
+    match try { f.as_str()? } {
+        .Ok(s) => .Some(s),
+        .Err(_) => .None,
+    }
+}
+
+priv fn json_nested_str(json_str: str, obj_key: str, key: str) -> Option<str> {
+    let bytes = std.bytes.of_str(json_str)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let obj = try { cur.field(obj_key)? } catch { _ => return .None }
+    let f = try { obj.field(key)? } catch { _ => return .None }
+    match try { f.as_str()? } {
+        .Ok(s) => .Some(s),
+        .Err(_) => .None,
+    }
+}
+
+priv fn json_arg_str(json_str: str, key: str) -> Option<str> {
+    let bytes = std.bytes.of_str(json_str)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let params = try { cur.field("params")? } catch { _ => return .None }
+    let args = try { params.field("arguments")? } catch { _ => return .None }
+    let f = try { args.field(key)? } catch { _ => return .None }
+    match try { f.as_str()? } {
+        .Ok(s) => .Some(s),
+        .Err(_) => .None,
+    }
+}
+
+priv fn json_arg_bool(json_str: str, key: str) -> Option<bool> {
+    let bytes = std.bytes.of_str(json_str)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let params = try { cur.field("params")? } catch { _ => return .None }
+    let args = try { params.field("arguments")? } catch { _ => return .None }
+    let f = try { args.field(key)? } catch { _ => return .None }
+    match try { f.as_bool()? } {
+        .Ok(b) => .Some(b),
+        .Err(_) => .None,
+    }
+}
+
+priv fn json_arg_i64(json_str: str, key: str) -> Option<i64> {
+    let bytes = std.bytes.of_str(json_str)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let params = try { cur.field("params")? } catch { _ => return .None }
+    let args = try { params.field("arguments")? } catch { _ => return .None }
+    let f = try { args.field(key)? } catch { _ => return .None }
+    match try { f.as_i64()? } {
+        .Ok(v) => .Some(v),
+        .Err(_) => {
+            match try { f.as_str()? } {
+                .Ok(s) => backlog_blood.yaml_fm.parse_i64_opt(s),
+                .Err(_) => .None,
+            }
+        }
+    }
+}
+
+priv fn json_arg_u64(json_str: str, key: str) -> Option<u64> {
+    match json_arg_i64(json_str, key) {
+        .Some(v) => if v >= 0 { .Some(v.to_u64()) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn json_arg_str_list(json_str: str, key: str) -> Option<Vec<str>> {
+    let bytes = std.bytes.of_str(json_str)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let params = try { cur.field("params")? } catch { _ => return .None }
+    let args = try { params.field("arguments")? } catch { _ => return .None }
+    let f = try { args.field(key)? } catch { _ => return .None }
+    match try { f.kind()? } {
+        .Ok(k) => {
+            if k is .Array {
+                let out: Vec<str> = []
+                let iter = f
+                while true {
+                    match try { iter.next_elem()? } {
+                        .Ok(opt_el) => {
+                            if opt_el is .Some(el) {
+                                match try { el.as_str()? } {
+                                    .Ok(s) => {
+                                        let t = s.trim()
+                                        if t.len() > 0 { out.push(t) }
+                                    }
+                                    .Err(_) => {}
+                                }
+                            } else {
+                                break
+                            }
+                        }
+                        .Err(_) => break,
+                    }
+                }
+                return .Some(out)
+            }
+        }
+        .Err(_) => return .None,
+    }
+    match try { f.as_str()? } {
+        .Ok(s) => {
+            let out: Vec<str> = []
+            for part in s.split(",") {
+                let t = part.trim()
+                if t.len() > 0 { out.push(t) }
+            }
+            .Some(out)
+        }
+        .Err(_) => .None,
+    }
+}
+
+priv fn json_arg_u64_list(json_str: str, key: str) -> Option<Vec<u64>> {
+    let bytes = std.bytes.of_str(json_str)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let params = try { cur.field("params")? } catch { _ => return .None }
+    let args = try { params.field("arguments")? } catch { _ => return .None }
+    let f = try { args.field(key)? } catch { _ => return .None }
+    match try { f.kind()? } {
+        .Ok(k) => {
+            if k is .Array {
+                let out: Vec<u64> = []
+                let iter = f
+                while true {
+                    match try { iter.next_elem()? } {
+                        .Ok(opt_el) => {
+                            if opt_el is .Some(el) {
+                                match try { el.as_i64()? } {
+                                    .Ok(v) => if v >= 0 { out.push(v.to_u64()) },
+                                    .Err(_) => {
+                                        match try { el.as_str()? } {
+                                            .Ok(s) => out.push(backlog_blood.yaml_fm.parse_u64_val(s, 0)),
+                                            .Err(_) => {}
+                                        }
+                                    }
+                                }
+                            } else {
+                                break
+                            }
+                        }
+                        .Err(_) => break,
+                    }
+                }
+                return .Some(out)
+            }
+        }
+        .Err(_) => return .None,
+    }
+    match try { f.as_i64()? } {
+        .Ok(v) => if v >= 0 { .Some([v.to_u64()]) } else { .None },
+        .Err(_) => .None,
+    }
+}
+
+priv fn wrap_rpc_result(id_raw: str, result_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"result\":${result_json}}"
+}
+
+priv fn wrap_rpc_error(id_raw: str, code: i64, message: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"error\":{\"code\":${std.text.show(code)},\"message\":")
+    backlog_blood.analysis.json_escape_into(mut out, message)
+    out.push_str("}}")
+    try { out.to_str()? } catch { _ => "{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"error\":{\"code\":-32603,\"message\":\"error\"}}" }
+}
+
+priv fn wrap_tool_text(id_raw: str, text: str, is_error: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 96)
+    out.push_str("{\"content\":[{\"type\":\"text\",\"text\":")
+    backlog_blood.analysis.json_escape_into(mut out, text)
+    out.push_str("}],\"isError\":")
+    out.push_str(if is_error { "true}" } else { "false}" })
+    let body = try { out.to_str()? } catch { _ => "{\"content\":[],\"isError\":true}" }
+    wrap_rpc_result(id_raw, body)
+}
+
+pub fn tools_list_json() -> str {
+    r#"{"tools":[
+{"name":"task_list","description":"List tasks grouped by status","inputSchema":{"type":"object","properties":{"status":{"type":"string"},"priority":{"type":"string"},"label":{"type":"string"},"labels":{"type":"array","items":{"type":"string"}},"assignee":{"type":"string"},"milestone":{"type":"string"},"type":{"type":"string"},"search":{"type":"string"},"limit":{"type":"number"},"ready":{"type":"boolean"},"needsFeedback":{"type":"boolean"},"unassigned":{"type":"boolean"}}}},
+{"name":"task_search","description":"Search tasks, documents, and decisions","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"number"},"status":{"type":"string"},"priority":{"type":"string"},"type":{"type":"string"},"modifiedFiles":{"type":"array","items":{"type":"string"}}},"required":["query"]}},
+{"name":"task_view","description":"View detailed task information by ID","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}},
+{"name":"task_create","description":"Create a new task in backlog/tasks","inputSchema":{"type":"object","properties":{"title":{"type":"string"},"description":{"type":"string"},"status":{"type":"string"},"priority":{"type":"string"},"type":{"type":"string"},"milestone":{"type":"string"},"labels":{"type":"array","items":{"type":"string"}},"assignee":{"type":"array","items":{"type":"string"}},"dependencies":{"type":"array","items":{"type":"string"}},"parentTaskId":{"type":"string"},"dueDate":{"type":"string"},"ordinal":{"type":"number"},"acceptanceCriteria":{"type":"array","items":{"type":"string"}},"definitionOfDoneAdd":{"type":"array","items":{"type":"string"}},"disableDefinitionOfDoneDefaults":{"type":"boolean"},"references":{"type":"array","items":{"type":"string"}},"documentation":{"type":"array","items":{"type":"string"}},"modifiedFiles":{"type":"array","items":{"type":"string"}},"finalSummary":{"type":"string"}},"required":["title"]}},
+{"name":"task_edit","description":"Edit an existing task","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"title":{"type":"string"},"status":{"type":"string"},"priority":{"type":"string"},"type":{"type":"string"},"milestone":{"type":"string"},"dueDate":{"type":"string"},"ordinal":{"type":"number"},"description":{"type":"string"},"labels":{"type":"array","items":{"type":"string"}},"assignee":{"type":"array","items":{"type":"string"}},"dependencies":{"type":"array","items":{"type":"string"}},"references":{"type":"array","items":{"type":"string"}},"addReferences":{"type":"array","items":{"type":"string"}},"removeReferences":{"type":"array","items":{"type":"string"}},"documentation":{"type":"array","items":{"type":"string"}},"addDocumentation":{"type":"array","items":{"type":"string"}},"removeDocumentation":{"type":"array","items":{"type":"string"}},"modifiedFiles":{"type":"array","items":{"type":"string"}},"planSet":{"type":"string"},"planAppend":{"type":"array","items":{"type":"string"}},"planClear":{"type":"boolean"},"notesSet":{"type":"string"},"notesAppend":{"type":"array","items":{"type":"string"}},"notesClear":{"type":"boolean"},"implementationNotes":{"type":"string"},"finalSummary":{"type":"string"},"finalSummaryAppend":{"type":"array","items":{"type":"string"}},"finalSummaryClear":{"type":"boolean"},"commentsAppend":{"type":"array","items":{"type":"string"}},"commentAuthor":{"type":"string"},"acceptanceCriteriaSet":{"type":"array","items":{"type":"string"}},"acceptanceCriteriaAdd":{"type":"array","items":{"type":"string"}},"acceptanceCriteriaCheck":{"type":"array","items":{"type":"number"}},"acceptanceCriteriaUncheck":{"type":"array","items":{"type":"number"}},"acceptanceCriteriaRemove":{"type":"array","items":{"type":"number"}},"definitionOfDoneAdd":{"type":"array","items":{"type":"string"}},"definitionOfDoneCheck":{"type":"array","items":{"type":"number"}},"definitionOfDoneUncheck":{"type":"array","items":{"type":"number"}},"definitionOfDoneRemove":{"type":"array","items":{"type":"number"}},"expectedRevision":{"type":"string"}},"required":["id"]}},
+{"name":"task_ask","description":"Ask a numbered question on a task","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"question":{"type":"string"},"body":{"type":"string"},"author":{"type":"string"}},"required":["id"]}},
+{"name":"task_answer","description":"Answer an open question on a task","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"index":{"type":"number"},"number":{"type":"number"},"answer":{"type":"string"},"body":{"type":"string"},"author":{"type":"string"}},"required":["id"]}},
+{"name":"task_promote_answer","description":"Promote a task answer into a decision","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"index":{"type":"number"},"number":{"type":"number"},"title":{"type":"string"},"decision":{"type":"string"}},"required":["id"]}},
+{"name":"task_archive","description":"Archive a task","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}},
+{"name":"task_complete","description":"Move a task to the final status","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}},
+{"name":"task_restore","description":"Restore an archived task","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}},
+{"name":"task_delete","description":"Delete a task","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}},
+{"name":"task_demote","description":"Demote a task to drafts","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}},
+{"name":"draft_list","description":"List drafts","inputSchema":{"type":"object","properties":{}}},
+{"name":"draft_create","description":"Create a draft","inputSchema":{"type":"object","properties":{"title":{"type":"string"},"description":{"type":"string"}},"required":["title"]}},
+{"name":"draft_promote","description":"Promote a draft to a task","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}},
+{"name":"document_list","description":"List project documents","inputSchema":{"type":"object","properties":{"search":{"type":"string"}}}},
+{"name":"document_view","description":"View a document by ID","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}},
+{"name":"document_create","description":"Create a project document","inputSchema":{"type":"object","properties":{"title":{"type":"string"},"content":{"type":"string"},"type":{"type":"string"},"path":{"type":"string"},"tags":{"type":"array","items":{"type":"string"}}},"required":["title"]}},
+{"name":"document_update","description":"Update a project document","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"title":{"type":"string"},"content":{"type":"string"},"type":{"type":"string"},"path":{"type":"string"},"tags":{"type":"array","items":{"type":"string"}}},"required":["id"]}},
+{"name":"document_search","description":"Search project documents","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"number"}},"required":["query"]}},
+{"name":"document_delete","description":"Delete a project document","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}},
+{"name":"decision_list","description":"List architectural decisions","inputSchema":{"type":"object","properties":{}}},
+{"name":"decision_view","description":"View a decision by ID","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}},
+{"name":"decision_create","description":"Create an architectural decision","inputSchema":{"type":"object","properties":{"title":{"type":"string"},"status":{"type":"string"},"context":{"type":"string"},"decision":{"type":"string"},"consequences":{"type":"string"},"alternatives":{"type":"string"}},"required":["title"]}},
+{"name":"decision_edit","description":"Edit an architectural decision","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"title":{"type":"string"},"status":{"type":"string"},"context":{"type":"string"},"decision":{"type":"string"},"consequences":{"type":"string"},"alternatives":{"type":"string"},"supersededBy":{"type":"string"}},"required":["id"]}},
+{"name":"decision_update","description":"Update an architectural decision","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"title":{"type":"string"},"status":{"type":"string"},"context":{"type":"string"},"decision":{"type":"string"},"consequences":{"type":"string"},"alternatives":{"type":"string"},"supersededBy":{"type":"string"}},"required":["id"]}},
+{"name":"decision_archive","description":"Archive a decision","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}},
+{"name":"decision_restore","description":"Restore an archived decision","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}},
+{"name":"decision_delete","description":"Delete a decision","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}},
+{"name":"milestone_list","description":"List milestones and task counts","inputSchema":{"type":"object","properties":{}}},
+{"name":"milestone_add","description":"Create a milestone","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"title":{"type":"string"},"description":{"type":"string"},"dueDate":{"type":"string"}}}},
+{"name":"milestone_rename","description":"Rename a milestone","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"from":{"type":"string"},"title":{"type":"string"},"to":{"type":"string"},"updateTasks":{"type":"boolean"},"dueDate":{"type":"string"}}}},
+{"name":"milestone_remove","description":"Remove a milestone","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"name":{"type":"string"},"taskHandling":{"type":"string"},"reassignTo":{"type":"string"}}}},
+{"name":"milestone_archive","description":"Archive a milestone","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"name":{"type":"string"}}}},
+{"name":"workspace_list","description":"List workspace projects","inputSchema":{"type":"object","properties":{}}},
+{"name":"workspace_list_projects","description":"List workspace projects and task counts","inputSchema":{"type":"object","properties":{}}},
+{"name":"workspace_project_tools","description":"List tools available for a workspace project","inputSchema":{"type":"object","properties":{"project":{"type":"string"}},"required":["project"]}},
+{"name":"workspace_project_call","description":"Invoke a tool on a workspace project","inputSchema":{"type":"object","properties":{"project":{"type":"string"},"tool":{"type":"string"},"arguments":{"type":"object"}},"required":["project","tool"]}},
+{"name":"workspace_decision_promote","description":"Promote a decision from a workspace project to the workspace root","inputSchema":{"type":"object","properties":{"project":{"type":"string"},"id":{"type":"string"}},"required":["project","id"]}},
+{"name":"document_archive","description":"Archive a document","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}},
+{"name":"document_restore","description":"Restore an archived document","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}},
+{"name":"definition_of_done_defaults_get","description":"Get default Definition of Done items","inputSchema":{"type":"object","properties":{}}},
+{"name":"definition_of_done_defaults_upsert","description":"Update default Definition of Done items","inputSchema":{"type":"object","properties":{"items":{"type":"string"}},"required":["items"]}},
+{"name":"get_backlog_instructions","description":"Get Backlog.md workflow instructions","inputSchema":{"type":"object","properties":{"instruction":{"type":"string"},"guide":{"type":"string"}}}},
+{"name":"get_workflow_overview","description":"Return Backlog.md workflow overview","inputSchema":{"type":"object","properties":{}}},
+{"name":"get_task_creation_guide","description":"Return task creation guide","inputSchema":{"type":"object","properties":{}}},
+{"name":"get_task_execution_guide","description":"Return task execution guide","inputSchema":{"type":"object","properties":{}}},
+{"name":"get_task_finalization_guide","description":"Return task finalization guide","inputSchema":{"type":"object","properties":{}}}
+]}"#.replace("\n", "")
+}
+
+pub fn resources_list_json() -> str {
+    r#"{"resources":[{"uri":"backlog://workflow/overview","name":"Workflow Overview","mimeType":"text/markdown"},{"uri":"backlog://workflow/task-creation","name":"Task Creation Guide","mimeType":"text/markdown"},{"uri":"backlog://workflow/task-execution","name":"Task Execution Guide","mimeType":"text/markdown"},{"uri":"backlog://workflow/task-finalization","name":"Task Finalization Guide","mimeType":"text/markdown"},{"uri":"backlog://init-required","name":"Initialization Required","mimeType":"text/markdown"}]}"#
+}
+
+pub fn handle_message(root_dir: str, line: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    let trimmed = line.trim()
+    if trimmed.len() == 0 { return .None }
+    let id_raw = json_id_raw(trimmed)
+    let method = json_str_field(trimmed, "method") ?? ""
+
+    // Notifications have no response
+    if method.starts_with("notifications/") {
+        return .None
+    }
+    if method == "initialize" {
+        return .Some(wrap_rpc_result(id_raw, r#"{"protocolVersion":"2024-11-05","capabilities":{"tools":{},"resources":{},"prompts":{}},"serverInfo":{"name":"backlog.md-blood","version":"0.1.0"}}"#))
+    }
+    if method == "ping" || method == "logging/setLevel" {
+        return .Some(wrap_rpc_result(id_raw, "{}"))
+    }
+    if method == "tools/list" {
+        return .Some(wrap_rpc_result(id_raw, tools_list_json()))
+    }
+    if method == "resources/list" {
+        return .Some(wrap_rpc_result(id_raw, resources_list_json()))
+    }
+    if method == "prompts/list" {
+        return .Some(wrap_rpc_result(id_raw, r#"{"prompts":[]}"#))
+    }
+    if method == "resources/read" {
+        let uri = json_nested_str(trimmed, "params", "uri") ?? ""
+        let guide_name = if uri.ends_with("/overview") { "overview" }
+            else if uri.ends_with("/task-creation") { "task-creation" }
+            else if uri.ends_with("/task-execution") { "task-execution" }
+            else if uri.ends_with("/task-finalization") { "task-finalization" }
+            else { "init-required" }
+        let body = backlog_blood.guidelines.get_guide(guide_name) ?? ""
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"contents\":[{\"uri\":")
+        backlog_blood.analysis.json_escape_into(mut out, uri)
+        out.push_str(",\"mimeType\":\"text/markdown\",\"text\":")
+        backlog_blood.analysis.json_escape_into(mut out, body)
+        out.push_str("}]}")
+        let res = try { out.to_str()? } catch { _ => "{\"contents\":[]}" }
+        return .Some(wrap_rpc_result(id_raw, res))
+    }
+    if method == "tools/call" {
+        let tool = json_nested_str(trimmed, "params", "name") ?? ""
+        if tool == "get_backlog_instructions" {
+            let g = json_arg_str(trimmed, "instruction") ?? json_arg_str(trimmed, "guide") ?? "overview"
+            return .Some(wrap_tool_text(id_raw, backlog_blood.guidelines.get_guide(g) ?? "", false))
+        }
+        if tool == "workspace_project_tools" {
+            return .Some(wrap_tool_text(id_raw, tools_list_json(), false))
+        }
+        if tool == "get_workflow_overview" {
+            return .Some(wrap_tool_text(id_raw, backlog_blood.guidelines.get_guide("overview") ?? "", false))
+        }
+        if tool == "get_task_creation_guide" {
+            return .Some(wrap_tool_text(id_raw, backlog_blood.guidelines.get_guide("task-creation") ?? "", false))
+        }
+        if tool == "get_task_execution_guide" {
+            return .Some(wrap_tool_text(id_raw, backlog_blood.guidelines.get_guide("task-execution") ?? "", false))
+        }
+        if tool == "get_task_finalization_guide" {
+            return .Some(wrap_tool_text(id_raw, backlog_blood.guidelines.get_guide("task-finalization") ?? "", false))
+        }
+        let store = try { backlog_blood.store.ProjectStore.open(root_dir)? } catch {
+            e => return .Some(wrap_tool_text(id_raw, e.message, true))
+        }
+        if tool == "task_list" {
+            let tasks = store.load_active_tasks()
+            let all_local = store.load_all_local_tasks()
+            let sf = json_arg_str(trimmed, "status")
+            let pf = json_arg_str(trimmed, "priority")
+            let lf: Option<str> = match json_arg_str(trimmed, "label") {
+                .Some(s) => .Some(s),
+                .None => match json_arg_str_list(trimmed, "labels") {
+                    .Some(ls) => if ls.len() > 0 { .Some(ls[0].clone()) } else { .None },
+                    .None => .None,
+                }
+            }
+            let af = json_arg_str(trimmed, "assignee")
+            let mf = json_arg_str(trimmed, "milestone")
+            let tf = json_arg_str(trimmed, "type")
+            let search_q = json_arg_str(trimmed, "search")
+            let only_ready = json_arg_bool(trimmed, "ready") ?? false
+            let only_fb = json_arg_bool(trimmed, "needsFeedback") ?? false
+            let only_unass = json_arg_bool(trimmed, "unassigned") ?? false
+            let lim = json_arg_u64(trimmed, "limit") ?? 0u64
+            let opts = backlog_blood.search.SearchOptions {
+                status_filter: sf,
+                priority_filter: pf,
+                label_filter: lf,
+                assignee_filter: af,
+                milestone_filter: mf,
+            }
+            let filtered: Vec<backlog_blood.types.Task> = []
+            for t in move tasks {
+                if !backlog_blood.search.task_matches_filters(t, opts) { continue }
+                if only_ready && !backlog_blood.analysis.is_task_ready(t, all_local.view_of(), store.config) { continue }
+                if only_fb && !backlog_blood.analysis.task_needs_feedback(t) { continue }
+                if only_unass && t.assignee.len() > 0 { continue }
+                if tf is .Some(tt) {
+                    match t.task_type {
+                        .Some(x) => if !std.text.eq_ignore_ascii_case(x, tt) { continue },
+                        .None => continue,
+                    }
+                }
+                if search_q is .Some(sq) {
+                    let ql = std.text.ascii_lower_str(sq.trim())
+                    if ql.len() > 0 {
+                        let hay = std.text.ascii_lower_str("${t.id} ${t.title} ${t.description}")
+                        if !hay.contains(ql) { continue }
+                    }
+                }
+                filtered.push(t)
+                if lim > 0 && filtered.len() >= lim { break }
+            }
+            let text = backlog_blood.analysis.format_task_list_plain(filtered.view_of(), store.config)
+            return .Some(wrap_tool_text(id_raw, text, false))
+        }
+        if tool == "task_search" {
+            let q = json_arg_str(trimmed, "query") ?? ""
+            let lim = json_arg_u64(trimmed, "limit") ?? 25u64
+            let all_raw = store.load_all_local_tasks()
+            let tf = json_arg_str(trimmed, "type")
+            let mfs = json_arg_str_list(trimmed, "modifiedFiles")
+            let all: Vec<backlog_blood.types.Task> = []
+            for t in move all_raw {
+                if tf is .Some(tt) {
+                    match t.task_type {
+                        .Some(x) => if !std.text.eq_ignore_ascii_case(x, tt.trim()) { continue },
+                        .None => continue,
+                    }
+                }
+                if mfs is .Some(req_files) {
+                    if req_files.len() > 0 {
+                        let any_match = false
+                        for rf in req_files {
+                            let rfl = std.text.ascii_lower_str(rf.trim())
+                            for f in t.modified_files {
+                                if std.text.ascii_lower_str(f).contains(rfl) { any_match = true; break }
+                            }
+                            if any_match { break }
+                        }
+                        if !any_match { continue }
+                    }
+                }
+                all.push(t)
+            }
+            let docs = store.load_docs()
+            let decs = store.load_decisions()
+            let hits = backlog_blood.search.run_search(
+                all.view_of(),
+                [],
+                docs.view_of(),
+                decs.view_of(),
+                backlog_blood.search.SearchOptions {
+                    query: q,
+                    status_filter: json_arg_str(trimmed, "status"),
+                    priority_filter: json_arg_str(trimmed, "priority"),
+                    limit: lim,
+                },
+            )
+            return .Some(wrap_tool_text(id_raw, backlog_blood.analysis.format_search_plain(hits.view_of()), false))
+        }
+        if tool == "task_view" {
+            let id = json_arg_str(trimmed, "id") ?? ""
+            match store.find_task_fast(id) {
+                .Some(t) => {
+                    let all = store.load_active_tasks()
+                    let text = backlog_blood.analysis.format_task_view_plain(t, all.view_of(), store.config)
+                    return .Some(wrap_tool_text(id_raw, text, false))
+                }
+                .None => return .Some(wrap_tool_text(id_raw, "Task not found: ${id}", true)),
+            }
+        }
+        if tool == "task_create" {
+            let title = json_arg_str(trimmed, "title") ?? ""
+            if title.len() == 0 {
+                return .Some(wrap_tool_text(id_raw, "Missing required argument: title", true))
+            }
+            let ac_items: Vec<backlog_blood.types.AcceptanceCriterion> = []
+            if json_arg_str_list(trimmed, "acceptanceCriteria") is .Some(acs) {
+                for i in 0..acs.len() {
+                    ac_items.push(backlog_blood.types.AcceptanceCriterion { index: i + 1, text: acs[i].clone(), checked: false })
+                }
+            }
+            let dod_items: Vec<backlog_blood.types.AcceptanceCriterion> = []
+            let no_dod = json_arg_bool(trimmed, "disableDefinitionOfDoneDefaults") ?? false
+            if !no_dod {
+                for i in 0..store.config.definition_of_done.len() {
+                    dod_items.push(backlog_blood.types.AcceptanceCriterion { index: i + 1, text: store.config.definition_of_done[i].clone(), checked: false })
+                }
+            }
+            if json_arg_str_list(trimmed, "definitionOfDoneAdd") is .Some(dods) {
+                for d in dods {
+                    dod_items.push(backlog_blood.types.AcceptanceCriterion { index: dod_items.len() + 1, text: d.clone(), checked: false })
+                }
+            }
+            let t = backlog_blood.types.Task {
+                id: store.next_task_id(),
+                title: title,
+                status: json_arg_str(trimmed, "status") ?? store.config.default_status.clone(),
+                priority: json_arg_str(trimmed, "priority"),
+                task_type: json_arg_str(trimmed, "type"),
+                milestone: json_arg_str(trimmed, "milestone"),
+                due_date: json_arg_str(trimmed, "dueDate"),
+                ordinal: json_arg_i64(trimmed, "ordinal"),
+                parent_task_id: json_arg_str(trimmed, "parentTaskId"),
+                assignee: json_arg_str_list(trimmed, "assignee") ?? [],
+                labels: json_arg_str_list(trimmed, "labels") ?? [],
+                dependencies: json_arg_str_list(trimmed, "dependencies") ?? [],
+                references: json_arg_str_list(trimmed, "references") ?? [],
+                documentation: json_arg_str_list(trimmed, "documentation") ?? [],
+                modified_files: json_arg_str_list(trimmed, "modifiedFiles") ?? [],
+                description: json_arg_str(trimmed, "description") ?? "",
+                final_summary: json_arg_str(trimmed, "finalSummary"),
+                acceptance_criteria: ac_items,
+                definition_of_done: dod_items,
+                created_date: backlog_blood.store.current_timestamp_utc(),
+            }
+            let saved = try { store.save_task(move t)? } catch {
+                _ => return .Some(wrap_tool_text(id_raw, "Failed to save task", true))
+            }
+            return .Some(wrap_tool_text(id_raw, "Created task ${saved.id}: ${saved.title}", false))
+        }
+        if tool == "task_edit" {
+            let id = json_arg_str(trimmed, "id") ?? ""
+            match store.find_task_fast(id) {
+                .Some(t) => {
+                    let exp_rev = json_arg_str(trimmed, "expectedRevision")
+                    if json_arg_str(trimmed, "title") is .Some(v) { t.title = v }
+                    if json_arg_str(trimmed, "status") is .Some(v) { t.status = v }
+                    if json_arg_str(trimmed, "priority") is .Some(v) { t.priority = if v.len() > 0 { .Some(v) } else { .None } }
+                    if json_arg_str(trimmed, "type") is .Some(v) { t.task_type = if v.len() > 0 { .Some(v) } else { .None } }
+                    if json_arg_str(trimmed, "milestone") is .Some(v) { t.milestone = if v.len() > 0 { .Some(v) } else { .None } }
+                    if json_arg_str(trimmed, "dueDate") is .Some(v) { t.due_date = if v.len() > 0 { .Some(v) } else { .None } }
+                    if json_arg_i64(trimmed, "ordinal") is .Some(v) { t.ordinal = .Some(v) }
+                    if json_arg_str(trimmed, "description") is .Some(v) { t.description = v }
+                    if json_arg_str_list(trimmed, "labels") is .Some(vs) { t.labels = vs }
+                    if json_arg_str_list(trimmed, "assignee") is .Some(vs) { t.assignee = vs }
+                    if json_arg_str_list(trimmed, "dependencies") is .Some(vs) { t.dependencies = vs }
+                    if json_arg_str_list(trimmed, "modifiedFiles") is .Some(vs) { t.modified_files = vs }
+                    if json_arg_str_list(trimmed, "references") is .Some(vs) { t.references = vs }
+                    if json_arg_str_list(trimmed, "addReferences") is .Some(vs) {
+                        for x in vs { if !t.references.contains(x) { t.references.push(x.clone()) } }
+                    }
+                    if json_arg_str_list(trimmed, "removeReferences") is .Some(rm) {
+                        let kept: Vec<str> = []
+                        for x in t.references { if !rm.contains(x) { kept.push(x.clone()) } }
+                        t.references = kept
+                    }
+                    if json_arg_str_list(trimmed, "documentation") is .Some(vs) { t.documentation = vs }
+                    if json_arg_str_list(trimmed, "addDocumentation") is .Some(vs) {
+                        for x in vs { if !t.documentation.contains(x) { t.documentation.push(x.clone()) } }
+                    }
+                    if json_arg_str_list(trimmed, "removeDocumentation") is .Some(rm) {
+                        let kept: Vec<str> = []
+                        for x in t.documentation { if !rm.contains(x) { kept.push(x.clone()) } }
+                        t.documentation = kept
+                    }
+                    if json_arg_bool(trimmed, "planClear") ?? false { t.implementation_plan = .None }
+                    if json_arg_str(trimmed, "planSet") is .Some(v) { t.implementation_plan = .Some(v) }
+                    if json_arg_str_list(trimmed, "planAppend") is .Some(vs) {
+                        for x in vs {
+                            let cur = t.implementation_plan.clone() ?? ""
+                            t.implementation_plan = .Some(if cur.len() > 0 { "${cur}\n${x}" } else { x.clone() })
+                        }
+                    }
+                    if json_arg_bool(trimmed, "notesClear") ?? false { t.implementation_notes = .None }
+                    if json_arg_str(trimmed, "notesSet") is .Some(v) { t.implementation_notes = .Some(v) }
+                    if json_arg_str(trimmed, "implementationNotes") is .Some(v) { t.implementation_notes = .Some(v) }
+                    if json_arg_str_list(trimmed, "notesAppend") is .Some(vs) {
+                        for x in vs {
+                            let cur = t.implementation_notes.clone() ?? ""
+                            t.implementation_notes = .Some(if cur.len() > 0 { "${cur}\n${x}" } else { x.clone() })
+                        }
+                    }
+                    if json_arg_bool(trimmed, "finalSummaryClear") ?? false { t.final_summary = .None }
+                    if json_arg_str(trimmed, "finalSummary") is .Some(v) { t.final_summary = .Some(v) }
+                    if json_arg_str_list(trimmed, "finalSummaryAppend") is .Some(vs) {
+                        for x in vs {
+                            let cur = t.final_summary.clone() ?? ""
+                            t.final_summary = .Some(if cur.len() > 0 { "${cur}\n${x}" } else { x.clone() })
+                        }
+                    }
+                    let c_auth = json_arg_str(trimmed, "commentAuthor")
+                    if json_arg_str_list(trimmed, "commentsAppend") is .Some(vs) {
+                        for c in vs {
+                            t.comments.push(backlog_blood.types.TaskComment {
+                                index: t.comments.len() + 1,
+                                body: c.clone(),
+                                created_date: backlog_blood.store.current_timestamp_utc(),
+                                author: c_auth.clone(),
+                            })
+                        }
+                    }
+                    if json_arg_str_list(trimmed, "acceptanceCriteriaSet") is .Some(vs) {
+                        let next_ac: Vec<backlog_blood.types.AcceptanceCriterion> = []
+                        for i in 0..vs.len() {
+                            next_ac.push(backlog_blood.types.AcceptanceCriterion { index: i + 1, text: vs[i].clone(), checked: false })
+                        }
+                        t.acceptance_criteria = next_ac
+                    }
+                    if json_arg_str_list(trimmed, "acceptanceCriteriaAdd") is .Some(vs) {
+                        for x in vs {
+                            t.acceptance_criteria.push(backlog_blood.types.AcceptanceCriterion { index: t.acceptance_criteria.len() + 1, text: x.clone(), checked: false })
+                        }
+                    }
+                    if json_arg_u64_list(trimmed, "acceptanceCriteriaCheck") is .Some(idxs) {
+                        for idx in idxs {
+                            for i in 0..t.acceptance_criteria.len() {
+                                if t.acceptance_criteria[i].index == idx || i + 1 == idx { t.acceptance_criteria[i].checked = true }
+                            }
+                        }
+                    }
+                    if json_arg_u64_list(trimmed, "acceptanceCriteriaUncheck") is .Some(idxs) {
+                        for idx in idxs {
+                            for i in 0..t.acceptance_criteria.len() {
+                                if t.acceptance_criteria[i].index == idx || i + 1 == idx { t.acceptance_criteria[i].checked = false }
+                            }
+                        }
+                    }
+                    if json_arg_u64_list(trimmed, "acceptanceCriteriaRemove") is .Some(idxs) {
+                        let kept_ac: Vec<backlog_blood.types.AcceptanceCriterion> = []
+                        let n_i: u64 = 1
+                        for ac in t.acceptance_criteria {
+                            if !idxs.contains(ac.index) {
+                                kept_ac.push(backlog_blood.types.AcceptanceCriterion { index: n_i, text: ac.text.clone(), checked: ac.checked })
+                                n_i = n_i + 1
+                            }
+                        }
+                        t.acceptance_criteria = kept_ac
+                    }
+                    if json_arg_str_list(trimmed, "definitionOfDoneAdd") is .Some(vs) {
+                        for x in vs {
+                            t.definition_of_done.push(backlog_blood.types.AcceptanceCriterion { index: t.definition_of_done.len() + 1, text: x.clone(), checked: false })
+                        }
+                    }
+                    if json_arg_u64_list(trimmed, "definitionOfDoneCheck") is .Some(idxs) {
+                        for idx in idxs {
+                            for i in 0..t.definition_of_done.len() {
+                                if t.definition_of_done[i].index == idx || i + 1 == idx { t.definition_of_done[i].checked = true }
+                            }
+                        }
+                    }
+                    if json_arg_u64_list(trimmed, "definitionOfDoneUncheck") is .Some(idxs) {
+                        for idx in idxs {
+                            for i in 0..t.definition_of_done.len() {
+                                if t.definition_of_done[i].index == idx || i + 1 == idx { t.definition_of_done[i].checked = false }
+                            }
+                        }
+                    }
+                    if json_arg_u64_list(trimmed, "definitionOfDoneRemove") is .Some(idxs) {
+                        let kept_d: Vec<backlog_blood.types.AcceptanceCriterion> = []
+                        let n_i: u64 = 1
+                        for d in t.definition_of_done {
+                            if !idxs.contains(d.index) {
+                                kept_d.push(backlog_blood.types.AcceptanceCriterion { index: n_i, text: d.text.clone(), checked: d.checked })
+                                n_i = n_i + 1
+                            }
+                        }
+                        t.definition_of_done = kept_d
+                    }
+                    t.updated_date = .Some(backlog_blood.store.current_timestamp_utc())
+                    let saved = try { store.save_task_checked(move t, exp_rev)? } catch {
+                        e => return .Some(wrap_tool_text(id_raw, e.message, true))
+                    }
+                    return .Some(wrap_tool_text(id_raw, "Updated task ${saved.id}", false))
+                }
+                .None => return .Some(wrap_tool_text(id_raw, "Task not found: ${id}", true)),
+            }
+        }
+        if tool == "task_ask" {
+            let id = json_arg_str(trimmed, "id") ?? ""
+            let q = json_arg_str(trimmed, "body") ?? json_arg_str(trimmed, "question") ?? ""
+            let saved = try { store.ask_question(id, q, json_arg_str(trimmed, "author"))? } catch { e => return .Some(wrap_tool_text(id_raw, e.message, true)) }
+            return .Some(wrap_tool_text(id_raw, "Added question to ${saved.id}", false))
+        }
+        if tool == "task_answer" {
+            let id = json_arg_str(trimmed, "id") ?? ""
+            let idx = json_arg_u64(trimmed, "number") ?? json_arg_u64(trimmed, "index") ?? 1u64
+            let ans = json_arg_str(trimmed, "body") ?? json_arg_str(trimmed, "answer") ?? ""
+            let saved = try { store.answer_question(id, idx, ans, json_arg_str(trimmed, "author"))? } catch { e => return .Some(wrap_tool_text(id_raw, e.message, true)) }
+            return .Some(wrap_tool_text(id_raw, "Answered Q${std.text.show(idx)} on ${saved.id}", false))
+        }
+        if tool == "task_promote_answer" {
+            let id = json_arg_str(trimmed, "id") ?? ""
+            let idx = json_arg_u64(trimmed, "number") ?? json_arg_u64(trimmed, "index") ?? 1u64
+            let pair = try {
+                store.promote_answer_with_decision(id, idx, json_arg_str(trimmed, "title"), json_arg_str(trimmed, "decision"))?
+            } catch { e => return .Some(wrap_tool_text(id_raw, e.message, true)) }
+            return .Some(wrap_tool_text(id_raw, "Promoted Q${std.text.show(idx)} on ${pair.0.id} to ${pair.1.id}", false))
+        }
+        if tool == "task_complete" {
+            let id = json_arg_str(trimmed, "id") ?? ""
+            match store.find_task_fast(id) {
+                .Some(t) => {
+                    let done_status = if store.config.statuses.len() > 0 {
+                        store.config.statuses[store.config.statuses.len() - 1].clone()
+                    } else { "Done" }
+                    t.status = done_status
+                    t.updated_date = .Some(backlog_blood.store.current_timestamp_utc())
+                    let saved = try { store.save_task(move t)? } catch {
+                        _ => return .Some(wrap_tool_text(id_raw, "Failed to complete ${id}", true))
+                    }
+                    return .Some(wrap_tool_text(id_raw, "Completed task ${saved.id}", false))
+                }
+                .None => return .Some(wrap_tool_text(id_raw, "Task not found: ${id}", true)),
+            }
+        }
+        if tool == "task_archive" {
+            let id = json_arg_str(trimmed, "id") ?? ""
+            let saved = try { store.archive_task(id)? } catch {
+                e => return .Some(wrap_tool_text(id_raw, e.message, true))
+            }
+            return .Some(wrap_tool_text(id_raw, "Archived task ${saved.id}", false))
+        }
+        if tool == "task_restore" {
+            let id = json_arg_str(trimmed, "id") ?? ""
+            let saved = try { store.restore_task(id)? } catch {
+                e => return .Some(wrap_tool_text(id_raw, e.message, true))
+            }
+            return .Some(wrap_tool_text(id_raw, "Restored task ${saved.id}", false))
+        }
+        if tool == "task_delete" {
+            let id = json_arg_str(trimmed, "id") ?? ""
+            let del = try { store.delete_task(id)? } catch {
+                e => return .Some(wrap_tool_text(id_raw, e.message, true))
+            }
+            return .Some(wrap_tool_text(id_raw, "Deleted task ${del}", false))
+        }
+        if tool == "task_demote" {
+            let id = json_arg_str(trimmed, "id") ?? ""
+            let saved = try { store.demote_task(id)? } catch {
+                e => return .Some(wrap_tool_text(id_raw, e.message, true))
+            }
+            return .Some(wrap_tool_text(id_raw, "Demoted task ${id} to ${saved.id}", false))
+        }
+        if tool == "draft_list" {
+            let drafts = store.load_drafts()
+            let out = std.bytes.Bytes.new()
+            out.push_str("Drafts:\n")
+            for d in drafts { out.push_str("  ${d.id} - ${d.title}\n") }
+            return .Some(wrap_tool_text(id_raw, (try { out.to_str()? } catch { _ => "" }), false))
+        }
+        if tool == "draft_create" {
+            let title = json_arg_str(trimmed, "title") ?? ""
+            let d = backlog_blood.types.Task {
+                id: store.next_draft_id(),
+                title: title,
+                status: "Draft",
+                description: json_arg_str(trimmed, "description") ?? "",
+                created_date: backlog_blood.store.current_timestamp_utc(),
+            }
+            let saved = try { store.save_draft(move d)? } catch {
+                _ => return .Some(wrap_tool_text(id_raw, "Failed to create draft", true))
+            }
+            return .Some(wrap_tool_text(id_raw, "Created draft ${saved.id}", false))
+        }
+        if tool == "draft_promote" {
+            let id = json_arg_str(trimmed, "id") ?? ""
+            let saved = try { store.promote_draft(id)? } catch {
+                e => return .Some(wrap_tool_text(id_raw, e.message, true))
+            }
+            return .Some(wrap_tool_text(id_raw, "Promoted draft ${id} to ${saved.id}", false))
+        }
+        if tool == "document_list" {
+            let docs = store.load_docs()
+            let search_q = json_arg_str(trimmed, "search")
+            let out = std.bytes.Bytes.new()
+            for d in docs {
+                if search_q is .Some(sq) {
+                    let ql = std.text.ascii_lower_str(sq.trim())
+                    if ql.len() > 0 {
+                        let hay = std.text.ascii_lower_str("${d.id} ${d.title} ${d.raw_content}")
+                        if !hay.contains(ql) { continue }
+                    }
+                }
+                out.push_str("${d.id} - ${d.title}\n")
+            }
+            return .Some(wrap_tool_text(id_raw, (try { out.to_str()? } catch { _ => "" }), false))
+        }
+        if tool == "document_view" {
+            let id = json_arg_str(trimmed, "id") ?? ""
+            match store.find_doc(id) {
+                .Some(d) => return .Some(wrap_tool_text(id_raw, "# ${d.title}\n\n${d.raw_content}", false)),
+                .None => return .Some(wrap_tool_text(id_raw, "Document not found: ${id}", true)),
+            }
+        }
+        if tool == "decision_list" {
+            let decs = store.load_decisions()
+            let out = std.bytes.Bytes.new()
+            for d in decs { out.push_str("${d.id} - ${d.title} (${d.status})\n") }
+            return .Some(wrap_tool_text(id_raw, (try { out.to_str()? } catch { _ => "" }), false))
+        }
+        if tool == "decision_view" {
+            let id = json_arg_str(trimmed, "id") ?? ""
+            match store.find_decision(id) {
+                .Some(d) => return .Some(wrap_tool_text(id_raw, "# ${d.id}: ${d.title}\n\nStatus: ${d.status}\n\n${d.raw_content}", false)),
+                .None => return .Some(wrap_tool_text(id_raw, "Decision not found: ${id}", true)),
+            }
+        }
+        if tool == "milestone_list" {
+            let ms = store.load_milestones()
+            let out = std.bytes.Bytes.new()
+            for m in ms { out.push_str("${m.id}: ${m.title}\n") }
+            return .Some(wrap_tool_text(id_raw, (try { out.to_str()? } catch { _ => "" }), false))
+        }
+        if tool == "milestone_add" {
+            let m = backlog_blood.types.Milestone {
+                id: store.next_milestone_id(),
+                title: json_arg_str(trimmed, "name") ?? json_arg_str(trimmed, "title") ?? "",
+                description: json_arg_str(trimmed, "description") ?? "",
+                due_date: json_arg_str(trimmed, "dueDate"),
+            }
+            let saved = try { store.save_milestone(move m)? } catch { _ => return .Some(wrap_tool_text(id_raw, "Failed to create milestone", true)) }
+            return .Some(wrap_tool_text(id_raw, "Created milestone ${saved.id}: ${saved.title}", false))
+        }
+        if tool == "milestone_rename" {
+            let from_id = json_arg_str(trimmed, "from") ?? json_arg_str(trimmed, "id") ?? ""
+            let to_title = json_arg_str(trimmed, "to") ?? json_arg_str(trimmed, "title") ?? ""
+            let upd = json_arg_bool(trimmed, "updateTasks") ?? true
+            let saved = try { store.rename_milestone(from_id, to_title, upd, json_arg_str(trimmed, "dueDate"))? } catch {
+                e => return .Some(wrap_tool_text(id_raw, e.message, true))
+            }
+            return .Some(wrap_tool_text(id_raw, "Renamed ${saved.id} to ${saved.title}", false))
+        }
+        if tool == "milestone_remove" {
+            let id = json_arg_str(trimmed, "name") ?? json_arg_str(trimmed, "id") ?? ""
+            let handling = json_arg_str(trimmed, "taskHandling") ?? "clear"
+            let del = try { store.remove_milestone_with_handling(id, handling, json_arg_str(trimmed, "reassignTo"))? } catch {
+                e => return .Some(wrap_tool_text(id_raw, e.message, true))
+            }
+            return .Some(wrap_tool_text(id_raw, "Removed milestone ${del}", false))
+        }
+        if tool == "milestone_archive" {
+            let id = json_arg_str(trimmed, "name") ?? json_arg_str(trimmed, "id") ?? ""
+            let saved = try { store.archive_milestone(id)? } catch { e => return .Some(wrap_tool_text(id_raw, e.message, true)) }
+            return .Some(wrap_tool_text(id_raw, "Archived milestone ${saved.id}", false))
+        }
+        if tool == "document_create" {
+            let d = backlog_blood.types.Document {
+                id: store.next_doc_id(),
+                title: json_arg_str(trimmed, "title") ?? "",
+                doc_type: json_arg_str(trimmed, "type") ?? "other",
+                path: json_arg_str(trimmed, "path"),
+                tags: json_arg_str_list(trimmed, "tags") ?? [],
+                created_date: backlog_blood.store.current_date_utc(),
+                raw_content: json_arg_str(trimmed, "content") ?? "",
+            }
+            let saved = try { store.save_doc(move d)? } catch { _ => return .Some(wrap_tool_text(id_raw, "Failed to create document", true)) }
+            return .Some(wrap_tool_text(id_raw, "Created document ${saved.id}", false))
+        }
+        if tool == "document_update" {
+            let id = json_arg_str(trimmed, "id") ?? ""
+            match move store.find_doc(id) {
+                .Some(d) => {
+                    if json_arg_str(trimmed, "title") is .Some(v) { d.title = v }
+                    if json_arg_str(trimmed, "content") is .Some(v) { d.raw_content = v }
+                    if json_arg_str(trimmed, "type") is .Some(v) { d.doc_type = v }
+                    if json_arg_str(trimmed, "path") is .Some(v) { d.path = .Some(v) }
+                    if json_arg_str_list(trimmed, "tags") is .Some(vs) { d.tags = vs }
+                    d.updated_date = .Some(backlog_blood.store.current_date_utc())
+                    let saved = try { store.save_doc(move d)? } catch { _ => return .Some(wrap_tool_text(id_raw, "Failed to update document", true)) }
+                    return .Some(wrap_tool_text(id_raw, "Updated document ${saved.id}", false))
+                }
+                .None => return .Some(wrap_tool_text(id_raw, "Document not found: ${id}", true)),
+            }
+        }
+        if tool == "document_search" {
+            let q = json_arg_str(trimmed, "query") ?? ""
+            let lim = json_arg_u64(trimmed, "limit") ?? 25u64
+            let docs = store.load_docs()
+            let hits = backlog_blood.search.run_search([], [], docs.view_of(), [], backlog_blood.search.SearchOptions { query: q, include_tasks: false, include_decisions: false, limit: lim })
+            return .Some(wrap_tool_text(id_raw, backlog_blood.analysis.format_search_plain(hits.view_of()), false))
+        }
+        if tool == "document_delete" {
+            let id = json_arg_str(trimmed, "id") ?? ""
+            let del = try { store.delete_doc(id)? } catch { e => return .Some(wrap_tool_text(id_raw, e.message, true)) }
+            return .Some(wrap_tool_text(id_raw, "Deleted document ${del}", false))
+        }
+        if tool == "decision_create" {
+            let d = backlog_blood.types.Decision {
+                id: store.next_decision_id(),
+                title: json_arg_str(trimmed, "title") ?? "",
+                date: backlog_blood.store.current_date_utc(),
+                status: json_arg_str(trimmed, "status") ?? "proposed",
+                context: json_arg_str(trimmed, "context") ?? "",
+                decision: json_arg_str(trimmed, "decision") ?? "",
+                consequences: json_arg_str(trimmed, "consequences") ?? "",
+                alternatives: json_arg_str(trimmed, "alternatives"),
+            }
+            let saved = try { store.save_decision(move d)? } catch { _ => return .Some(wrap_tool_text(id_raw, "Failed to create decision", true)) }
+            return .Some(wrap_tool_text(id_raw, "Created decision ${saved.id}", false))
+        }
+        if tool == "decision_edit" || tool == "decision_update" {
+            let id = json_arg_str(trimmed, "id") ?? ""
+            match move store.find_decision(id) {
+                .Some(d) => {
+                    if json_arg_str(trimmed, "title") is .Some(v) { d.title = v }
+                    if json_arg_str(trimmed, "status") is .Some(v) { d.status = v }
+                    if json_arg_str(trimmed, "context") is .Some(v) { d.context = v }
+                    if json_arg_str(trimmed, "decision") is .Some(v) { d.decision = v }
+                    if json_arg_str(trimmed, "consequences") is .Some(v) { d.consequences = v }
+                    if json_arg_str(trimmed, "alternatives") is .Some(v) { d.alternatives = .Some(v) }
+                    if json_arg_str(trimmed, "supersededBy") is .Some(v) { d.superseded_by = .Some(v) }
+                    d.updated_date = .Some(backlog_blood.store.current_date_utc())
+                    let saved = try { store.save_decision(move d)? } catch { _ => return .Some(wrap_tool_text(id_raw, "Failed to edit decision", true)) }
+                    return .Some(wrap_tool_text(id_raw, "Updated decision ${saved.id}", false))
+                }
+                .None => return .Some(wrap_tool_text(id_raw, "Decision not found: ${id}", true)),
+            }
+        }
+        if tool == "decision_archive" {
+            let id = json_arg_str(trimmed, "id") ?? ""
+            let saved = try { store.archive_decision(id)? } catch { e => return .Some(wrap_tool_text(id_raw, e.message, true)) }
+            return .Some(wrap_tool_text(id_raw, "Archived decision ${saved.id}", false))
+        }
+        if tool == "decision_restore" {
+            let id = json_arg_str(trimmed, "id") ?? ""
+            let saved = try { store.restore_decision(id)? } catch { e => return .Some(wrap_tool_text(id_raw, e.message, true)) }
+            return .Some(wrap_tool_text(id_raw, "Restored decision ${saved.id}", false))
+        }
+        if tool == "decision_delete" {
+            let id = json_arg_str(trimmed, "id") ?? ""
+            let del = try { store.delete_decision(id)? } catch { e => return .Some(wrap_tool_text(id_raw, e.message, true)) }
+            return .Some(wrap_tool_text(id_raw, "Deleted decision ${del}", false))
+        }
+        if tool == "definition_of_done_defaults_get" {
+            return .Some(wrap_tool_text(id_raw, std.text.join(store.config.definition_of_done.clone(), "\n"), false))
+        }
+        if tool == "definition_of_done_defaults_upsert" {
+            let items_raw = json_arg_str(trimmed, "items") ?? ""
+            let next_dod: Vec<str> = []
+            for part in items_raw.split(",") {
+                let p = part.trim()
+                if p.len() > 0 { next_dod.push(p) }
+            }
+            store.config.definition_of_done = next_dod
+            try { backlog_blood.store.save_config(store)? } catch { _ => return .Some(wrap_tool_text(id_raw, "Failed to update DoD defaults", true)) }
+            return .Some(wrap_tool_text(id_raw, "Updated Definition of Done defaults", false))
+        }
+        if tool == "document_archive" {
+            let id = json_arg_str(trimmed, "id") ?? ""
+            let saved = try { store.archive_doc(id)? } catch { e => return .Some(wrap_tool_text(id_raw, e.message, true)) }
+            return .Some(wrap_tool_text(id_raw, "Archived document ${saved.id}", false))
+        }
+        if tool == "document_restore" {
+            let id = json_arg_str(trimmed, "id") ?? ""
+            let saved = try { store.restore_doc(id)? } catch { e => return .Some(wrap_tool_text(id_raw, e.message, true)) }
+            return .Some(wrap_tool_text(id_raw, "Restored document ${saved.id}", false))
+        }
+        if tool == "workspace_list" || tool == "workspace_list_projects" {
+            let mf = std.path.join(root_dir, "backlog-workspace.yml")
+            let ws = try { backlog_blood.store.load_workspace(mf)? } catch { e => return .Some(wrap_tool_text(id_raw, e.message, true)) }
+            let out = std.bytes.Bytes.new()
+            for p in ws.projects { out.push_str("${p.key}: ${p.path}\n") }
+            return .Some(wrap_tool_text(id_raw, (try { out.to_str()? } catch { _ => "" }), false))
+        }
+        if tool == "workspace_decision_promote" {
+            let pkey = json_arg_str(trimmed, "project") ?? ""
+            let did = json_arg_str(trimmed, "id") ?? ""
+            let mf = std.path.join(root_dir, "backlog-workspace.yml")
+            let ws = try { backlog_blood.store.load_workspace(mf)? } catch { e => return .Some(wrap_tool_text(id_raw, e.message, true)) }
+            for p in ws.projects {
+                if std.text.eq_ignore_ascii_case(p.key, pkey) {
+                    let pdir = if p.path.starts_with("/") { p.path.clone() } else { std.path.join(root_dir, p.path) }
+                    let pst = try { backlog_blood.store.ProjectStore.open(pdir)? } catch { e => return .Some(wrap_tool_text(id_raw, e.message, true)) }
+                    let promoted = try { pst.promote_decision_to_workspace(root_dir, did, pkey)? } catch { e => return .Some(wrap_tool_text(id_raw, e.message, true)) }
+                    return .Some(wrap_tool_text(id_raw, "Promoted decision ${promoted.id} to workspace", false))
+                }
+            }
+            return .Some(wrap_tool_text(id_raw, "Workspace project not found: ${pkey}", true))
+        }
+        if tool == "workspace_project_call" {
+            let pkey = json_arg_str(trimmed, "project") ?? ""
+            let sub_tool = json_arg_str(trimmed, "tool") ?? ""
+            let mf = std.path.join(root_dir, "backlog-workspace.yml")
+            let ws = try { backlog_blood.store.load_workspace(mf)? } catch { e => return .Some(wrap_tool_text(id_raw, e.message, true)) }
+            for p in ws.projects {
+                if std.text.eq_ignore_ascii_case(p.key, pkey) {
+                    let pdir = if p.path.starts_with("/") { p.path.clone() } else { std.path.join(root_dir, p.path) }
+                    let sub_msg = "{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"method\":\"tools/call\",\"params\":{\"name\":\"${sub_tool}\",\"arguments\":{}}}"
+                    return handle_message(pdir, sub_msg)
+                }
+            }
+            return .Some(wrap_tool_text(id_raw, "Workspace project not found: ${pkey}", true))
+        }
+        return .Some(wrap_rpc_error(id_raw, -32601, "Unknown tool: ${tool}"))
+    }
+    .Some(wrap_rpc_error(id_raw, -32601, "Method not found: ${method}"))
+}
+
+pub fn run_stdio(root_dir: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let chunk = std.bytes.Bytes.with_capacity(8192)
+    let pending = std.bytes.Bytes.with_capacity(8192)
+    loop {
+        chunk.clear()
+        let n = std.sys.Stdio.read_in(mut chunk)?
+        if n == 0 {
+            if pending.len() > 0 {
+                let rem = try { pending.to_str()? } catch { _ => "" }
+                if handle_message(root_dir, rem) is .Some(resp) {
+                    std.sys.Stdio.write_out(std.bytes.of_str("${resp}\n").view_of())?
+                }
+            }
+            break
+        }
+        pending.push_bytes(chunk.view_of())
+        // Process complete lines
+        loop {
+            let view = pending.view_of()
+            let nl_pos: Option<u64> = .None
+            for i in 0..view.len() {
+                if view[i] == 10 {
+                    nl_pos = .Some(i)
+                    break
+                }
+            }
+            match nl_pos {
+                .Some(pos) => {
+                    let line_bytes = view[0..pos].to_vec()
+                    let rest = if pos + 1 < view.len() { view[pos + 1..view.len()].to_vec() } else { [] }
+                    pending.clear()
+                    pending.push_bytes(rest.view_of())
+                    let line = try { std.text.from_utf8(line_bytes)? } catch { _ => "" }
+                    if handle_message(root_dir, line) is .Some(resp) {
+                        std.sys.Stdio.write_out(std.bytes.of_str("${resp}\n").view_of())?
+                    }
+                }
+                .None => break,
+            }
+        }
+    }
+}

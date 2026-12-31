@@ -1,0 +1,1733 @@
+namespace backlog_blood.analysis
+
+// Dependency graph, project statistics, doctor diagnostics, Kanban board
+// markdown generation, and plain-text / JSON CLI formatters.
+
+pub fn json_escape_into(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 34 { out.push_byte(92); out.push_byte(34) }
+        else if b == 92 { out.push_byte(92); out.push_byte(92) }
+        else if b == 10 { out.push_byte(92); out.push_byte(110) }
+        else if b == 13 { out.push_byte(92); out.push_byte(114) }
+        else if b == 9 { out.push_byte(92); out.push_byte(116) }
+        else if b < 32 {
+            out.push_str("\\u00")
+            let hex = "0123456789abcdef"
+            out.push_byte(hex.byte((b >> 4).to_u64()))
+            out.push_byte(hex.byte((b & 15).to_u64()))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34)
+}
+
+pub fn json_str_array(mut out: std.bytes.Bytes, items: [str]) {
+    out.push_byte(91)
+    for i in 0..items.len() {
+        if i > 0 { out.push_byte(44) }
+        json_escape_into(mut out, items[i])
+    }
+    out.push_byte(93)
+}
+
+pub fn task_to_json(mut out: std.bytes.Bytes, t: backlog_blood.types.Task) {
+    out.push_str("{\"id\":")
+    json_escape_into(mut out, t.id)
+    out.push_str(",\"title\":")
+    json_escape_into(mut out, t.title)
+    out.push_str(",\"status\":")
+    json_escape_into(mut out, t.status)
+    out.push_str(",\"priority\":")
+    match t.priority { .Some(p) => json_escape_into(mut out, p), .None => out.push_str("null") }
+    out.push_str(",\"type\":")
+    match t.task_type { .Some(p) => json_escape_into(mut out, p), .None => out.push_str("null") }
+    out.push_str(",\"project\":")
+    match t.project { .Some(p) => json_escape_into(mut out, p), .None => out.push_str("null") }
+    out.push_str(",\"milestone\":")
+    match t.milestone { .Some(p) => json_escape_into(mut out, p), .None => out.push_str("null") }
+    out.push_str(",\"assignee\":")
+    json_str_array(mut out, t.assignee.view_of())
+    out.push_str(",\"labels\":")
+    json_str_array(mut out, t.labels.view_of())
+    out.push_str(",\"dependencies\":")
+    json_str_array(mut out, t.dependencies.view_of())
+    out.push_str(",\"references\":")
+    json_str_array(mut out, t.references.view_of())
+    out.push_str(",\"documentation\":")
+    json_str_array(mut out, t.documentation.view_of())
+    out.push_str(",\"modifiedFiles\":")
+    json_str_array(mut out, t.modified_files.view_of())
+    out.push_str(",\"createdDate\":")
+    json_escape_into(mut out, t.created_date)
+    out.push_str(",\"updatedDate\":")
+    match t.updated_date { .Some(u) => json_escape_into(mut out, u), .None => out.push_str("null") }
+    out.push_str(",\"lastModified\":")
+    match t.updated_date { .Some(u) => json_escape_into(mut out, u), .None => json_escape_into(mut out, t.created_date) }
+    out.push_str(",\"dueDate\":")
+    match t.due_date { .Some(u) => json_escape_into(mut out, u), .None => out.push_str("null") }
+    out.push_str(",\"description\":")
+    json_escape_into(mut out, t.description)
+    out.push_str(",\"rawContent\":")
+    json_escape_into(mut out, t.raw_content)
+    out.push_str(",\"implementationPlan\":")
+    match t.implementation_plan { .Some(u) => json_escape_into(mut out, u), .None => out.push_str("null") }
+    out.push_str(",\"implementationNotes\":")
+    match t.implementation_notes { .Some(u) => json_escape_into(mut out, u), .None => out.push_str("null") }
+    out.push_str(",\"finalSummary\":")
+    match t.final_summary { .Some(u) => json_escape_into(mut out, u), .None => out.push_str("null") }
+    out.push_str(",\"parentTaskId\":")
+    match t.parent_task_id { .Some(u) => json_escape_into(mut out, u), .None => out.push_str("null") }
+    out.push_str(",\"branch\":")
+    match t.branch { .Some(u) => json_escape_into(mut out, u), .None => out.push_str("null") }
+    out.push_str(",\"filePath\":")
+    json_escape_into(mut out, t.file_path)
+    out.push_str(",\"revision\":")
+    json_escape_into(mut out, t.revision)
+    out.push_str(",\"source\":")
+    match t.source {
+        .Local => out.push_str("\"local\""),
+        .Archived => out.push_str("\"archived\""),
+        .LocalBranch => out.push_str("\"local-branch\""),
+        .Remote => out.push_str("\"remote\""),
+    }
+    out.push_str(",\"acceptanceCriteria\":[")
+    for i in 0..t.acceptance_criteria.len() {
+        if i > 0 { out.push_byte(44) }
+        out.push_str("{\"index\":")
+        out.push_u64(t.acceptance_criteria[i].index)
+        out.push_str(",\"text\":")
+        json_escape_into(mut out, t.acceptance_criteria[i].text)
+        out.push_str(",\"checked\":")
+        out.push_str(if t.acceptance_criteria[i].checked { "true}" } else { "false}" })
+    }
+    out.push_str("],\"acceptanceCriteriaItems\":[")
+    for i in 0..t.acceptance_criteria.len() {
+        if i > 0 { out.push_byte(44) }
+        out.push_str("{\"index\":")
+        out.push_u64(t.acceptance_criteria[i].index)
+        out.push_str(",\"text\":")
+        json_escape_into(mut out, t.acceptance_criteria[i].text)
+        out.push_str(",\"checked\":")
+        out.push_str(if t.acceptance_criteria[i].checked { "true}" } else { "false}" })
+    }
+    out.push_str("],\"definitionOfDone\":[")
+    for i in 0..t.definition_of_done.len() {
+        if i > 0 { out.push_byte(44) }
+        out.push_str("{\"index\":")
+        out.push_u64(t.definition_of_done[i].index)
+        out.push_str(",\"text\":")
+        json_escape_into(mut out, t.definition_of_done[i].text)
+        out.push_str(",\"checked\":")
+        out.push_str(if t.definition_of_done[i].checked { "true}" } else { "false}" })
+    }
+    out.push_str("],\"definitionOfDoneItems\":[")
+    for i in 0..t.definition_of_done.len() {
+        if i > 0 { out.push_byte(44) }
+        out.push_str("{\"index\":")
+        out.push_u64(t.definition_of_done[i].index)
+        out.push_str(",\"text\":")
+        json_escape_into(mut out, t.definition_of_done[i].text)
+        out.push_str(",\"checked\":")
+        out.push_str(if t.definition_of_done[i].checked { "true}" } else { "false}" })
+    }
+    out.push_str("],\"comments\":[")
+    for i in 0..t.comments.len() {
+        if i > 0 { out.push_byte(44) }
+        let c = t.comments[i]
+        out.push_str("{\"index\":")
+        out.push_u64(c.index)
+        out.push_str(",\"body\":")
+        json_escape_into(mut out, c.body)
+        out.push_str(",\"createdDate\":")
+        json_escape_into(mut out, c.created_date)
+        out.push_str(",\"author\":")
+        match c.author { .Some(a) => json_escape_into(mut out, a), .None => out.push_str("null") }
+        out.push_byte(125)
+    }
+    out.push_str("],\"questions\":[")
+    for i in 0..t.questions.len() {
+        if i > 0 { out.push_byte(44) }
+        let q = t.questions[i]
+        out.push_str("{\"index\":")
+        out.push_u64(q.index)
+        out.push_str(",\"body\":")
+        json_escape_into(mut out, q.body)
+        out.push_str(",\"createdDate\":")
+        json_escape_into(mut out, q.created_date)
+        out.push_str(",\"author\":")
+        match q.author { .Some(a) => json_escape_into(mut out, a), .None => out.push_str("null") }
+        out.push_str(",\"answer\":")
+        match q.answer {
+            .Some(ans) => {
+                out.push_str("{\"body\":")
+                json_escape_into(mut out, ans.body)
+                out.push_str(",\"createdDate\":")
+                json_escape_into(mut out, ans.created_date)
+                out.push_str(",\"author\":")
+                match ans.author { .Some(a) => json_escape_into(mut out, a), .None => out.push_str("null") }
+                out.push_byte(125)
+            }
+            .None => out.push_str("null"),
+        }
+        out.push_str(",\"decisionId\":")
+        match q.decision_id { .Some(d) => json_escape_into(mut out, d), .None => out.push_str("null") }
+        out.push_byte(125)
+    }
+    out.push_str("]}")
+}
+
+pub fn tasks_to_json(tasks: [backlog_blood.types.Task]) -> str {
+    let out = std.bytes.Bytes.with_capacity(tasks.len() * 256 + 16)
+    out.push_byte(91)
+    for i in 0..tasks.len() {
+        if i > 0 { out.push_byte(44) }
+        task_to_json(mut out, tasks[i])
+    }
+    out.push_byte(93)
+    try { out.to_str()? } catch { _ => "[]" }
+}
+
+pub fn doc_to_json(mut out: std.bytes.Bytes, d: backlog_blood.types.Document) {
+    out.push_str("{\"id\":")
+    json_escape_into(mut out, d.id)
+    out.push_str(",\"title\":")
+    json_escape_into(mut out, d.title)
+    out.push_str(",\"name\":")
+    json_escape_into(mut out, d.title)
+    out.push_str(",\"type\":")
+    json_escape_into(mut out, d.doc_type)
+    out.push_str(",\"createdDate\":")
+    json_escape_into(mut out, d.created_date)
+    out.push_str(",\"lastModified\":")
+    match d.updated_date { .Some(u) => json_escape_into(mut out, u), .None => json_escape_into(mut out, d.created_date) }
+    out.push_str(",\"path\":")
+    match d.path { .Some(p) => json_escape_into(mut out, p), .None => json_escape_into(mut out, d.file_path) }
+    out.push_str(",\"tags\":")
+    json_str_array(mut out, d.tags.view_of())
+    out.push_str(",\"filePath\":")
+    json_escape_into(mut out, d.file_path)
+    out.push_str(",\"rawContent\":")
+    json_escape_into(mut out, d.raw_content)
+    out.push_byte(125)
+}
+
+pub fn decision_to_json(mut out: std.bytes.Bytes, d: backlog_blood.types.Decision) {
+    out.push_str("{\"id\":")
+    json_escape_into(mut out, d.id)
+    out.push_str(",\"title\":")
+    json_escape_into(mut out, d.title)
+    out.push_str(",\"date\":")
+    json_escape_into(mut out, d.date)
+    out.push_str(",\"status\":")
+    json_escape_into(mut out, d.status)
+    out.push_str(",\"context\":")
+    json_escape_into(mut out, d.context)
+    out.push_str(",\"decision\":")
+    json_escape_into(mut out, d.decision)
+    out.push_str(",\"consequences\":")
+    json_escape_into(mut out, d.consequences)
+    out.push_str(",\"filePath\":")
+    json_escape_into(mut out, d.file_path)
+    out.push_byte(125)
+}
+
+pub fn milestone_to_json(mut out: std.bytes.Bytes, m: backlog_blood.types.Milestone, total: u64, done: u64) {
+    out.push_str("{\"id\":")
+    json_escape_into(mut out, m.id)
+    out.push_str(",\"title\":")
+    json_escape_into(mut out, m.title)
+    out.push_str(",\"dueDate\":")
+    match m.due_date { .Some(u) => json_escape_into(mut out, u), .None => out.push_str("null") }
+    out.push_str(",\"description\":")
+    json_escape_into(mut out, m.description)
+    out.push_str(",\"rawContent\":")
+    json_escape_into(mut out, m.raw_content)
+    out.push_str(",\"archived\":")
+    out.push_str(if m.archived { "true" } else { "false" })
+    out.push_str(",\"total\":")
+    out.push_u64(total)
+    out.push_str(",\"doneCount\":")
+    out.push_u64(done)
+    out.push_str(",\"progress\":")
+    out.push_u64(if total > 0 { (done * 100) / total } else { 0 })
+    out.push_byte(125)
+}
+
+pub fn arrange_board_rows(statuses: [str], board_rows: [Vec<str>]) -> Vec<Vec<str>> {
+    if board_rows.len() == 0 {
+        return [statuses.to_vec()]
+    }
+    let remaining: Vec<str> = statuses.to_vec()
+    let rows: Vec<Vec<str>> = []
+    for row in board_rows {
+        let placed: Vec<str> = []
+        for name in row {
+            let trimmed = name.trim()
+            if trimmed.len() == 0 { continue }
+            let found_idx: Option<u64> = .None
+            for ri in 0..remaining.len() {
+                if std.text.eq_ignore_ascii_case(remaining[ri].trim(), trimmed) {
+                    found_idx = .Some(ri)
+                    break
+                }
+            }
+            if found_idx is .Some(fi) {
+                placed.push(remaining[fi].clone())
+                let next_rem: Vec<str> = []
+                for ri in 0..remaining.len() {
+                    if ri != fi { next_rem.push(remaining[ri].clone()) }
+                }
+                remaining = next_rem
+            }
+        }
+        if placed.len() > 0 { rows.push(placed) }
+    }
+    if remaining.len() > 0 { rows.push(remaining) }
+    if rows.len() > 0 { rows } else { [statuses.to_vec()] }
+}
+
+pub fn config_to_json(cfg: backlog_blood.types.BacklogConfig) -> str {
+    let out = std.bytes.Bytes.with_capacity(768)
+    out.push_str("{\"projectName\":")
+    json_escape_into(mut out, cfg.project_name)
+    out.push_str(",\"defaultStatus\":")
+    json_escape_into(mut out, cfg.default_status)
+    out.push_str(",\"statuses\":")
+    json_str_array(mut out, cfg.statuses.view_of())
+    out.push_str(",\"decisionStatuses\":")
+    json_str_array(mut out, cfg.decision_statuses.view_of())
+    out.push_str(",\"priorities\":")
+    json_str_array(mut out, cfg.priorities.view_of())
+    out.push_str(",\"types\":")
+    json_str_array(mut out, cfg.types.view_of())
+    out.push_str(",\"labels\":")
+    json_str_array(mut out, cfg.labels.view_of())
+    out.push_str(",\"projects\":")
+    json_str_array(mut out, cfg.projects.view_of())
+    out.push_str(",\"definitionOfDone\":")
+    json_str_array(mut out, cfg.definition_of_done.view_of())
+    out.push_str(",\"dateFormat\":")
+    json_escape_into(mut out, cfg.date_format)
+    out.push_str(",\"maxColumnWidth\":")
+    out.push_u64(cfg.max_column_width)
+    out.push_str(",\"defaultEditor\":")
+    match cfg.default_editor { .Some(e) => json_escape_into(mut out, e), .None => out.push_str("null") }
+    out.push_str(",\"autoOpenBrowser\":")
+    out.push_str(if cfg.auto_open_browser { "true" } else { "false" })
+    out.push_str(",\"hideEmptyColumns\":")
+    match cfg.hide_empty_columns {
+        .Some(h) => out.push_str(if h { "true" } else { "false" }),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"boardRows\":")
+    if cfg.board_rows.len() > 0 {
+        out.push_str(backlog_blood.yaml_fm.serialize_board_rows_json(cfg.board_rows.view_of()))
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\"defaultPort\":")
+    out.push_u64(cfg.default_port)
+    out.push_str(",\"browserHostname\":")
+    json_escape_into(mut out, cfg.browser_hostname)
+    out.push_str(",\"remoteOperations\":")
+    out.push_str(if cfg.remote_operations { "true" } else { "false" })
+    out.push_str(",\"autoCommit\":")
+    out.push_str(if cfg.auto_commit { "true" } else { "false" })
+    out.push_str(",\"filesystemOnly\":")
+    out.push_str(if cfg.filesystem_only { "true" } else { "false" })
+    out.push_str(",\"bypassGitHooks\":")
+    out.push_str(if cfg.bypass_git_hooks { "true" } else { "false" })
+    out.push_str(",\"checkActiveBranches\":")
+    out.push_str(if cfg.check_active_branches { "true" } else { "false" })
+    out.push_str(",\"activeBranchDays\":")
+    out.push_u64(cfg.active_branch_days)
+    out.push_str(",\"taskPrefix\":")
+    json_escape_into(mut out, cfg.task_prefix)
+    out.push_str(",\"prefixes\":{\"task\":")
+    json_escape_into(mut out, cfg.task_prefix)
+    out.push_str("}}")
+    try { out.to_str()? } catch { _ => "{}" }
+}
+
+pub fn search_results_to_json(results: [backlog_blood.types.SearchResult]) -> str {
+    let out = std.bytes.Bytes.with_capacity(results.len() * 128 + 16)
+    out.push_byte(91)
+    for i in 0..results.len() {
+        if i > 0 { out.push_byte(44) }
+        let r = results[i]
+        out.push_str("{\"kind\":")
+        match r.kind {
+            .Task => out.push_str("\"task\""),
+            .Draft => out.push_str("\"draft\""),
+            .Document => out.push_str("\"document\""),
+            .Decision => out.push_str("\"decision\""),
+        }
+        out.push_str(",\"id\":")
+        json_escape_into(mut out, r.id)
+        out.push_str(",\"title\":")
+        json_escape_into(mut out, r.title)
+        out.push_str(",\"status\":")
+        json_escape_into(mut out, r.status)
+        out.push_str(",\"score\":")
+        out.push_str(format_score(r.score))
+        out.push_str(",\"filePath\":")
+        json_escape_into(mut out, r.file_path)
+        out.push_byte(125)
+    }
+    out.push_byte(93)
+    try { out.to_str()? } catch { _ => "[]" }
+}
+
+pub fn format_score(score: f64) -> str {
+    let scaled = (score * 1000.0 + 0.5).to_u64()
+    let whole = scaled / 1000
+    let frac = scaled % 1000
+    let fstr = if frac < 10 { "00${std.text.show(frac)}" }
+        else if frac < 100 { "0${std.text.show(frac)}" }
+        else { std.text.show(frac) }
+    "${std.text.show(whole)}.${fstr}"
+}
+
+pub fn is_done_status(status: str, cfg: backlog_blood.types.BacklogConfig) -> bool {
+    if cfg.statuses.len() > 0 {
+        let last = cfg.statuses[cfg.statuses.len() - 1]
+        if std.text.eq_ignore_ascii_case(status.trim(), last.trim()) { return true }
+    }
+    let low = std.text.ascii_lower_str(status.trim())
+    low == "done" || low == "completed" || low == "closed"
+}
+
+pub fn status_icon(status: str, is_done: bool) -> str {
+    if is_done { return "●" }
+    let low = std.text.ascii_lower_str(status.trim())
+    if low.contains("progress") || low.contains("doing") || low.contains("review") {
+        "◐"
+    } else {
+        "○"
+    }
+}
+
+priv fn inc_count(mut counts: Vec<backlog_blood.types.StatusCount>, key: str) {
+    for i in 0..counts.len() {
+        if std.text.eq_ignore_ascii_case(counts[i].name, key) {
+            counts[i].count = counts[i].count + 1
+            return
+        }
+    }
+    counts.push(backlog_blood.types.StatusCount { name: key.clone(), count: 1 })
+}
+
+pub fn compute_statistics(
+    active: [backlog_blood.types.Task],
+    archived: [backlog_blood.types.Task],
+    drafts: [backlog_blood.types.Task],
+    docs: [backlog_blood.types.Document],
+    decisions: [backlog_blood.types.Decision],
+    milestones: [backlog_blood.types.Milestone],
+    cfg: backlog_blood.types.BacklogConfig,
+    today_ymd: str,
+) -> backlog_blood.types.ProjectStats {
+    let status_counts: Vec<backlog_blood.types.StatusCount> = []
+    for st in cfg.statuses {
+        status_counts.push(backlog_blood.types.StatusCount { name: st.clone(), count: 0 })
+    }
+    let priority_counts: Vec<backlog_blood.types.StatusCount> = []
+    let label_counts: Vec<backlog_blood.types.StatusCount> = []
+    let done_total: u64 = 0
+    let blocked: u64 = 0
+    let overdue: u64 = 0
+
+    for t in active {
+        inc_count(mut status_counts, if t.status.len() > 0 { t.status } else { "No Status" })
+        let d = is_done_status(t.status, cfg)
+        if d { done_total = done_total + 1 }
+        if t.dependencies.len() > 0 && !d { blocked = blocked + 1 }
+        if !d {
+            if t.due_date is .Some(due) {
+                if today_ymd.len() >= 10 && due.len() >= 10 && due[0..10] < today_ymd[0..10] {
+                    overdue = overdue + 1
+                }
+            }
+        }
+        let pk = match t.priority { .Some(p) => p, .None => "none" }
+        inc_count(mut priority_counts, pk)
+        for l in t.labels {
+            inc_count(mut label_counts, l)
+        }
+    }
+    for t in archived {
+        if is_done_status(t.status, cfg) { done_total = done_total + 1 }
+    }
+    let total = active.len() + archived.len()
+    let rate = if total > 0 { (done_total * 100) / total } else { 0 }
+
+    backlog_blood.types.ProjectStats {
+        total_tasks: total,
+        active_tasks: active.len(),
+        completed_tasks: done_total,
+        archived_tasks: archived.len(),
+        draft_count: drafts.len(),
+        doc_count: docs.len(),
+        decision_count: decisions.len(),
+        milestone_count: milestones.len(),
+        completion_rate: rate,
+        status_counts: status_counts,
+        priority_counts: priority_counts,
+        label_counts: label_counts,
+        blocked_tasks: blocked,
+        overdue_tasks: overdue,
+    }
+}
+
+pub fn stats_to_json(st: backlog_blood.types.ProjectStats) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"totalTasks\":")
+    out.push_u64(st.total_tasks)
+    out.push_str(",\"activeTasks\":")
+    out.push_u64(st.active_tasks)
+    out.push_str(",\"completedTasks\":")
+    out.push_u64(st.completed_tasks)
+    out.push_str(",\"archivedTasks\":")
+    out.push_u64(st.archived_tasks)
+    out.push_str(",\"draftCount\":")
+    out.push_u64(st.draft_count)
+    out.push_str(",\"docCount\":")
+    out.push_u64(st.doc_count)
+    out.push_str(",\"decisionCount\":")
+    out.push_u64(st.decision_count)
+    out.push_str(",\"milestoneCount\":")
+    out.push_u64(st.milestone_count)
+    out.push_str(",\"completionRate\":")
+    out.push_u64(st.completion_rate)
+    out.push_str(",\"completionPercentage\":")
+    out.push_u64(st.completion_rate)
+    out.push_str(",\"noPriorityCount\":")
+    let psum: u64 = 0
+    for pc in st.priority_counts { psum = psum + pc.count }
+    out.push_u64(if st.active_tasks > psum { st.active_tasks - psum } else { 0u64 })
+    out.push_str(",\"projectHealth\":{\"blockedTasks\":")
+    out.push_u64(st.blocked_tasks)
+    out.push_str(",\"overdueTasks\":")
+    out.push_u64(st.overdue_tasks)
+    out.push_str("},\"recentActivity\":{\"completed\":")
+    out.push_u64(st.completed_tasks)
+    out.push_str(",\"active\":")
+    out.push_u64(st.active_tasks)
+    out.push_str("},\"blockedTasks\":")
+    out.push_u64(st.blocked_tasks)
+    out.push_str(",\"overdueTasks\":")
+    out.push_u64(st.overdue_tasks)
+    out.push_str(",\"statusCounts\":{")
+    for i in 0..st.status_counts.len() {
+        if i > 0 { out.push_byte(44) }
+        json_escape_into(mut out, st.status_counts[i].name)
+        out.push_byte(58)
+        out.push_u64(st.status_counts[i].count)
+    }
+    out.push_str("},\"priorityCounts\":{")
+    for i in 0..st.priority_counts.len() {
+        if i > 0 { out.push_byte(44) }
+        json_escape_into(mut out, st.priority_counts[i].name)
+        out.push_byte(58)
+        out.push_u64(st.priority_counts[i].count)
+    }
+    out.push_str("},\"labelCounts\":{")
+    for i in 0..st.label_counts.len() {
+        if i > 0 { out.push_byte(44) }
+        json_escape_into(mut out, st.label_counts[i].name)
+        out.push_byte(58)
+        out.push_u64(st.label_counts[i].count)
+    }
+    out.push_str("}}")
+    try { out.to_str()? } catch { _ => "{}" }
+}
+
+pub fn run_doctor(
+    active: [backlog_blood.types.Task],
+    docs: [backlog_blood.types.Document],
+    decisions: [backlog_blood.types.Decision],
+    prefix: str,
+) -> backlog_blood.types.DoctorReport {
+    let issues: Vec<backlog_blood.types.DoctorIssue> = []
+    let seen_tasks: Map<str, str> = Map.new()
+
+    for t in active {
+        let key = std.text.ascii_lower_str(t.id)
+        if seen_tasks.contains(key) {
+            issues.push(backlog_blood.types.DoctorIssue {
+                severity: .Error,
+                code: "duplicate_task_id",
+                message: "Duplicate task ID ${t.id}",
+                entity_id: t.id.clone(),
+                file_path: t.file_path.clone(),
+            })
+        } else {
+            seen_tasks.insert(key, t.file_path.clone())
+        }
+        // Self-referential dependency check
+        for dep in t.dependencies {
+            if backlog_blood.store.ids_match(dep, t.id, prefix) {
+                issues.push(backlog_blood.types.DoctorIssue {
+                    severity: .Error,
+                    code: "self_dependency",
+                    message: "Task ${t.id} depends on itself",
+                    entity_id: t.id.clone(),
+                    file_path: t.file_path.clone(),
+                })
+            }
+        }
+    }
+
+    let seen_docs: Set<str> = Set.new()
+    for d in docs {
+        let k = std.text.ascii_lower_str(d.id)
+        if seen_docs.contains(k) {
+            issues.push(backlog_blood.types.DoctorIssue {
+                severity: .Warning,
+                code: "duplicate_doc_id",
+                message: "Duplicate document ID ${d.id}",
+                entity_id: d.id.clone(),
+                file_path: d.file_path.clone(),
+            })
+        } else {
+            seen_docs.insert(k)
+        }
+    }
+
+    let seen_decs: Set<str> = Set.new()
+    for dec in decisions {
+        let k = std.text.ascii_lower_str(dec.id)
+        if seen_decs.contains(k) {
+            issues.push(backlog_blood.types.DoctorIssue {
+                severity: .Warning,
+                code: "duplicate_decision_id",
+                message: "Duplicate decision ID ${dec.id}",
+                entity_id: dec.id.clone(),
+                file_path: dec.file_path.clone(),
+            })
+        } else {
+            seen_decs.insert(k)
+        }
+    }
+
+    // General cycle detection using iterative DFS (color: 0=unvisited, 1=visiting, 2=done)
+    let deps_map: Map<str, Vec<str>> = Map.new()
+    let id_to_orig: Map<str, str> = Map.new()
+    let id_to_path: Map<str, str> = Map.new()
+    let all_keys: Vec<str> = []
+    for t in active {
+        let tk = std.text.ascii_lower_str(t.id)
+        if !deps_map.contains(tk) {
+            all_keys.push(tk.clone())
+        }
+        deps_map.insert(tk.clone(), t.dependencies.clone())
+        id_to_orig.insert(tk.clone(), t.id.clone())
+        id_to_path.insert(tk, t.file_path.clone())
+    }
+    let color: Map<str, u8> = Map.new()
+    let reported_cycles: Set<str> = Set.new()
+    for start_k in all_keys {
+        if (color.lookup(start_k) ?? 0u8) != 0u8 { continue }
+        let stack_node: Vec<str> = [start_k.clone()]
+        let stack_idx: Vec<u64> = [0u64]
+        color.insert(start_k.clone(), 1u8)
+        while stack_node.len() > 0 {
+            let top = stack_node.len() - 1
+            let cur = stack_node[top].clone()
+            let ni = stack_idx[top]
+            let edge_list: Vec<str> = deps_map.lookup(cur) ?? []
+            if ni >= edge_list.len() {
+                color.insert(cur, 2u8)
+                let _ = try { stack_node.pop()? } catch { _ => "" }
+                let _ = try { stack_idx.pop()? } catch { _ => 0u64 }
+                continue
+            }
+            stack_idx[top] = ni + 1
+            let target_raw = edge_list[ni].clone()
+            let target_k = std.text.ascii_lower_str(target_raw)
+            if !deps_map.contains(target_k) { continue }
+            let tc = color.lookup(target_k) ?? 0u8
+            if tc == 1u8 && target_k != cur {
+                let ckey = "${cur}->${target_k}"
+                if !reported_cycles.contains(ckey) {
+                    reported_cycles.insert(ckey)
+                    let cur_orig = id_to_orig.lookup(cur) ?? cur.clone()
+                    let tgt_orig = id_to_orig.lookup(target_k) ?? target_raw.clone()
+                    issues.push(backlog_blood.types.DoctorIssue {
+                        severity: .Warning,
+                        code: "cyclic_dependency",
+                        message: "Cyclic dependency detected involving ${cur_orig} -> ${tgt_orig}",
+                        entity_id: cur_orig,
+                        file_path: id_to_path.lookup(cur) ?? "",
+                    })
+                }
+            } else if tc == 0u8 {
+                color.insert(target_k.clone(), 1u8)
+                stack_node.push(target_k)
+                stack_idx.push(0u64)
+            }
+        }
+    }
+
+    backlog_blood.types.DoctorReport {
+        issues: issues,
+        fixed_count: 0,
+        checked_tasks: active.len(),
+        checked_docs: docs.len(),
+        checked_decisions: decisions.len(),
+    }
+}
+
+pub fn repair_doctor(store: backlog_blood.store.ProjectStore) -> backlog_blood.types.DoctorReport needs { std.sys.Fs, std.sys.Clock } {
+    let active = store.load_active_tasks()
+    let docs = store.load_docs()
+    let decs = store.load_decisions()
+    let seen_ids: Set<str> = Set.new()
+    let fixed: u64 = 0
+
+    for t in move active {
+        let changed = false
+        let old_path = t.file_path.clone()
+        let key = std.text.ascii_lower_str(t.id)
+
+        // 1. Repair duplicate task IDs
+        if seen_ids.contains(key) {
+            let new_id = store.next_task_id()
+            t.id = new_id.clone()
+            t.file_path = std.path.join(store.tasks_dir(), backlog_blood.store.task_filename(t.id, t.title))
+            t.updated_date = .Some(backlog_blood.store.current_timestamp_utc())
+            seen_ids.insert(std.text.ascii_lower_str(new_id))
+            changed = true
+        } else {
+            seen_ids.insert(key)
+        }
+
+        // 2. Repair self-referential dependencies
+        let clean_deps: Vec<str> = []
+        let removed_self = false
+        for dep in t.dependencies {
+            if backlog_blood.store.ids_match(dep, t.id, store.config.task_prefix) {
+                removed_self = true
+            } else {
+                clean_deps.push(dep.clone())
+            }
+        }
+        if removed_self {
+            t.dependencies = clean_deps
+            t.updated_date = .Some(backlog_blood.store.current_timestamp_utc())
+            changed = true
+        }
+
+        if changed {
+            let saved_ok = try {
+                let saved = store.save_task(move t)?
+                if old_path != saved.file_path {
+                    backlog_blood.store.remove_file_if_exists(old_path)
+                }
+                true
+            } catch { _ => false }
+            if saved_ok { fixed = fixed + 1 }
+        }
+    }
+
+    let final_active = store.load_active_tasks()
+    let report = run_doctor(final_active.view_of(), docs.view_of(), decs.view_of(), store.config.task_prefix)
+    report.fixed_count = fixed
+    report
+}
+
+pub fn format_doctor_text(r: backlog_blood.types.DoctorReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("Backlog Doctor Report\n")
+    out.push_str("Checked: ${std.text.show(r.checked_tasks)} tasks, ${std.text.show(r.checked_docs)} docs, ${std.text.show(r.checked_decisions)} decisions\n")
+    if r.issues.len() == 0 {
+        out.push_str("No issues found.\n")
+    } else {
+        out.push_str("Issues found: ${std.text.show(r.issues.len())}\n")
+        for iss in r.issues {
+            let tag = match iss.severity { .Error => "[ERROR]", .Warning => "[WARN]" }
+            out.push_str("  ${tag} ${iss.code}: ${iss.message}\n")
+        }
+    }
+    try { out.to_str()? } catch { _ => "" }
+}
+
+
+pub fn doctor_to_json(r: backlog_blood.types.DoctorReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"checkedTasks\":")
+    out.push_u64(r.checked_tasks)
+    out.push_str(",\"checkedDocs\":")
+    out.push_u64(r.checked_docs)
+    out.push_str(",\"checkedDecisions\":")
+    out.push_u64(r.checked_decisions)
+    out.push_str(",\"fixedCount\":")
+    out.push_u64(r.fixed_count)
+    out.push_str(",\"issues\":[")
+    for i in 0..r.issues.len() {
+        if i > 0 { out.push_byte(44) }
+        out.push_str("{\"severity\":")
+        match r.issues[i].severity { .Error => out.push_str("\"error\""), .Warning => out.push_str("\"warning\"") }
+        out.push_str(",\"code\":")
+        json_escape_into(mut out, r.issues[i].code)
+        out.push_str(",\"message\":")
+        json_escape_into(mut out, r.issues[i].message)
+        out.push_str(",\"entityId\":")
+        json_escape_into(mut out, r.issues[i].entity_id)
+        out.push_byte(125)
+    }
+    out.push_str("]}")
+    try { out.to_str()? } catch { _ => "{}" }
+}
+
+pub fn format_task_list_plain(tasks: [backlog_blood.types.Task], cfg: backlog_blood.types.BacklogConfig) -> str {
+    let out = std.bytes.Bytes.with_capacity(tasks.len() * 96 + 64)
+    let ordered: Vec<str> = []
+    for st in cfg.statuses {
+        ordered.push(st.clone())
+    }
+    for t in tasks {
+        let found = false
+        for s in ordered {
+            if std.text.eq_ignore_ascii_case(s, t.status) { found = true; break }
+        }
+        if !found && t.status.len() > 0 {
+            ordered.push(t.status.clone())
+        }
+    }
+
+    for st in ordered {
+        let group: Vec<u64> = []
+        for i in 0..tasks.len() {
+            if std.text.eq_ignore_ascii_case(tasks[i].status, st) {
+                group.push(i)
+            }
+        }
+        if group.len() == 0 { continue }
+        out.push_str("${st}:\n")
+        for idx in group {
+            let t = tasks[idx]
+            out.push_str("  ")
+            if t.priority is .Some(p) {
+                out.push_str("[${std.text.ascii_upper_str(p)}] ")
+            }
+            if t.task_type is .Some(ty) {
+                out.push_str("[${ty}] ")
+            }
+            out.push_str("${t.id} - ${t.title}")
+            if t.acceptance_criteria.len() > 0 {
+                let done_ac: u64 = 0
+                for ac in t.acceptance_criteria {
+                    if ac.checked { done_ac = done_ac + 1 }
+                }
+                out.push_str(" (ac: ${std.text.show(done_ac)}/${std.text.show(t.acceptance_criteria.len())})")
+            }
+            out.push_byte(10)
+        }
+        out.push_byte(10)
+    }
+    try { out.to_str()? } catch { _ => "" }
+}
+
+
+pub fn format_task_view_plain(t: backlog_blood.types.Task, all_tasks: [backlog_blood.types.Task], cfg: backlog_blood.types.BacklogConfig) -> str {
+    let out = std.bytes.Bytes.with_capacity(512 + t.description.len())
+    if t.file_path.len() > 0 {
+        out.push_str("File: ${t.file_path}\n\n")
+    }
+    out.push_str("Task ${t.id} - ${t.title}\n")
+    out.push_str("==================================================\n\n")
+    let done = is_done_status(t.status, cfg)
+    let arch_suf = if t.source is .Archived { " (archived)" } else { "" }
+    out.push_str("Status: ${status_icon(t.status, done)} ${t.status}${arch_suf}\n")
+    if t.priority is .Some(p) {
+        let cap = if p.len() > 0 {
+            let first = std.text.ascii_upper_str(p[0..1].clone())
+            let rest = if p.len() > 1 { p[1..p.len()].clone() } else { "" }
+            "${first}${rest}"
+        } else { p }
+        out.push_str("Priority: ${cap}\n")
+    }
+    if t.task_type is .Some(ty) { out.push_str("Type: ${ty}\n") }
+    if t.project is .Some(pj) { out.push_str("Project: ${pj}\n") }
+    if t.assignee.len() > 0 {
+        out.push_str("Assignee: ")
+        for i in 0..t.assignee.len() {
+            if i > 0 { out.push_str(", ") }
+            let a = t.assignee[i]
+            if a.starts_with("@") { out.push_str(a) } else { out.push_str("@${a}") }
+        }
+        out.push_byte(10)
+    }
+    if t.reporter is .Some(r) {
+        let rs = if r.starts_with("@") { r } else { "@${r}" }
+        out.push_str("Reporter: ${rs}\n")
+    }
+    if t.created_date.len() > 0 { out.push_str("Created: ${t.created_date} (UTC)\n") }
+    if t.updated_date is .Some(u) { out.push_str("Updated: ${u} (UTC)\n") }
+    if t.due_date is .Some(d) { out.push_str("Due: ${d}\n") }
+    if t.labels.len() > 0 {
+        out.push_str("Labels: ${std.text.join(t.labels.clone(), ", ")}\n")
+    }
+    if t.milestone is .Some(ms) { out.push_str("Milestone: ${ms}\n") }
+    if t.parent_task_id is .Some(pid) { out.push_str("Parent: ${pid}\n") }
+
+    // Full transitive dependency graph (forward Depends on + reverse Dependents)
+    let task_by_key: Map<str, u64> = Map.new()
+    let rev_deps: Map<str, Vec<str>> = Map.new()
+    for i in 0..all_tasks.len() {
+        let k = std.text.ascii_lower_str(all_tasks[i].id)
+        task_by_key.insert(k.clone(), i)
+        for d in all_tasks[i].dependencies {
+            let dk = std.text.ascii_lower_str(d)
+            let cur_list = rev_deps.lookup(dk) ?? []
+            cur_list.push(all_tasks[i].id.clone())
+            rev_deps.insert(dk, cur_list)
+        }
+    }
+    let root_key = std.text.ascii_lower_str(t.id)
+    let fwd_lines: Vec<str> = []
+    let fwd_total = count_and_render_graph(t.dependencies.view_of(), all_tasks, task_by_key, rev_deps, false, root_key, cfg, mut fwd_lines)
+    let rev_direct = rev_deps.lookup(root_key) ?? []
+    let rev_lines: Vec<str> = []
+    let rev_total = count_and_render_graph(rev_direct.view_of(), all_tasks, task_by_key, rev_deps, true, root_key, cfg, mut rev_lines)
+
+    if fwd_total > 0 || rev_total > 0 {
+        out.push_str("\nDependency Graph:\n--------------------------------------------------\n")
+        if fwd_total > 0 {
+            out.push_str("Depends on (${std.text.show(t.dependencies.len())} direct, ${std.text.show(fwd_total)} total):\n")
+            for ln in fwd_lines {
+                out.push_str("${ln}\n")
+            }
+        }
+        if rev_total > 0 {
+            if fwd_total > 0 { out.push_byte(10) }
+            out.push_str("Dependents (${std.text.show(rev_direct.len())} direct, ${std.text.show(rev_total)} total):\n")
+            for ln in rev_lines {
+                out.push_str("${ln}\n")
+            }
+        }
+    }
+
+    out.push_str("\nDescription:\n--------------------------------------------------\n")
+    let desc = t.description.trim()
+    out.push_str(if desc.len() > 0 { desc } else { "No description provided" })
+    out.push_str("\n\nAcceptance Criteria:\n--------------------------------------------------\n")
+    if t.acceptance_criteria.len() > 0 {
+        for i in 0..t.acceptance_criteria.len() {
+            let ac = t.acceptance_criteria[i]
+            let mark = if ac.checked { "- [x]" } else { "- [ ]" }
+            out.push_str("${mark} #${std.text.show(i + 1)} ${ac.text}\n")
+        }
+    } else {
+        out.push_str("No acceptance criteria defined\n")
+    }
+    out.push_str("\nDefinition of Done:\n--------------------------------------------------\n")
+    if t.definition_of_done.len() > 0 {
+        for i in 0..t.definition_of_done.len() {
+            let dod = t.definition_of_done[i]
+            let mark = if dod.checked { "- [x]" } else { "- [ ]" }
+            out.push_str("${mark} #${std.text.show(i + 1)} ${dod.text}\n")
+        }
+    } else {
+        out.push_str("No Definition of Done items defined\n")
+    }
+    if t.implementation_plan is .Some(plan) {
+        let p = plan.trim()
+        if p.len() > 0 {
+            out.push_str("\nImplementation Plan:\n--------------------------------------------------\n${p}\n")
+        }
+    }
+    if t.implementation_notes is .Some(notes) {
+        let n = notes.trim()
+        if n.len() > 0 {
+            out.push_str("\nImplementation Notes:\n--------------------------------------------------\n${n}\n")
+        }
+    }
+    if t.final_summary is .Some(fs) {
+        let f = fs.trim()
+        if f.len() > 0 {
+            out.push_str("\nFinal Summary:\n--------------------------------------------------\n${f}\n")
+        }
+    }
+    if t.questions.len() > 0 {
+        out.push_str("\nQuestions & Answers:\n--------------------------------------------------\n")
+        for q in t.questions {
+            let auth = match q.author { .Some(a) => " by ${a}", .None => "" }
+            out.push_str("Q${std.text.show(q.index)} (${q.created_date}${auth}): ${q.body}\n")
+            if q.answer is .Some(ans) {
+                let aauth = match ans.author { .Some(a) => " by ${a}", .None => "" }
+                out.push_str("  A (${ans.created_date}${aauth}): ${ans.body}\n")
+            }
+            if q.decision_id is .Some(did) {
+                out.push_str("  Decision: ${did}\n")
+            }
+        }
+    }
+    try { out.to_str()? } catch { _ => "" }
+}
+
+
+priv fn count_and_render_graph(
+    direct: [str],
+    all_tasks: [backlog_blood.types.Task],
+    task_by_key: Map<str, u64>,
+    rev_deps: Map<str, Vec<str>>,
+    is_reverse: bool,
+    root_key: str,
+    cfg: backlog_blood.types.BacklogConfig,
+    mut lines: Vec<str>,
+) -> u64 {
+    if direct.len() == 0 { return 0 }
+    let seen: Set<str> = Set.new()
+    seen.insert(root_key.clone())
+    let total: u64 = 0
+    // Explicit DFS stack of (id, prefix, is_last, depth)
+    let st_id: Vec<str> = []
+    let st_pfx: Vec<str> = []
+    let st_last: Vec<bool> = []
+    let st_depth: Vec<u64> = []
+    let i = direct.len()
+    while i > 0 {
+        i = i - 1
+        st_id.push(direct[i].clone())
+        st_pfx.push("")
+        st_last.push(i + 1 == direct.len())
+        st_depth.push(1)
+    }
+    while st_id.len() > 0 {
+        let cur_id = try { st_id.pop()? } catch { _ => break }
+        let pfx = try { st_pfx.pop()? } catch { _ => "" }
+        let is_last = try { st_last.pop()? } catch { _ => true }
+        let depth = try { st_depth.pop()? } catch { _ => 1u64 }
+        let branch = if is_last { "└─ " } else { "├─ " }
+        let ck = std.text.ascii_lower_str(cur_id)
+        let label = match task_by_key.lookup(ck) {
+            .Some(idx) => {
+                let ct = all_tasks[idx]
+                let state = if is_done_status(ct.status, cfg) { "completed" } else { ct.status.clone() }
+                "${ct.id} - ${ct.title} [${state}]"
+            }
+            .None => "${cur_id} - unknown task ID",
+        }
+        if ck == root_key {
+            lines.push("${pfx}${branch}${label} (cycle)")
+            continue
+        }
+        if seen.contains(ck) {
+            lines.push("${pfx}${branch}${label} (shown above)")
+            continue
+        }
+        seen.insert(ck.clone())
+        total = total + 1
+        lines.push("${pfx}${branch}${label}")
+        if depth >= 16 { continue }
+        let next_list: Vec<str> = if is_reverse {
+            rev_deps.lookup(ck) ?? []
+        } else {
+            match task_by_key.lookup(ck) {
+                .Some(idx) => all_tasks[idx].dependencies.clone(),
+                .None => [],
+            }
+        }
+        let child_pfx = if is_last { "${pfx}   " } else { "${pfx}│  " }
+        let j = next_list.len()
+        while j > 0 {
+            j = j - 1
+            st_id.push(next_list[j].clone())
+            st_pfx.push(child_pfx.clone())
+            st_last.push(j + 1 == next_list.len())
+            st_depth.push(depth + 1)
+        }
+    }
+    total
+}
+
+pub fn format_search_plain(results: [backlog_blood.types.SearchResult]) -> str {
+    let out = std.bytes.Bytes.with_capacity(results.len() * 80 + 32)
+    let has_tasks = false
+    for r in results {
+        if r.kind is .Task {
+            if !has_tasks { out.push_str("Tasks:\n"); has_tasks = true }
+            let pr = match r.priority { .Some(p) => " [${std.text.ascii_upper_str(p)}]", .None => "" }
+            out.push_str("  ${r.id} - ${r.title} (${r.status})${pr} [score ${format_score(r.score)}]\n")
+        }
+    }
+    let has_docs = false
+    for r in results {
+        if r.kind is .Document {
+            if !has_docs { out.push_str("Documents:\n"); has_docs = true }
+            out.push_str("  ${r.id} - ${r.title} [score ${format_score(r.score)}]\n")
+        }
+    }
+    let has_decs = false
+    for r in results {
+        if r.kind is .Decision {
+            if !has_decs { out.push_str("Decisions:\n"); has_decs = true }
+            out.push_str("  ${r.id} - ${r.title} (${r.status}) [score ${format_score(r.score)}]\n")
+        }
+    }
+    let has_drafts = false
+    for r in results {
+        if r.kind is .Draft {
+            if !has_drafts { out.push_str("Drafts:\n"); has_drafts = true }
+            out.push_str("  ${r.id} - ${r.title} [score ${format_score(r.score)}]\n")
+        }
+    }
+    if results.len() == 0 {
+        out.push_str("No results found.\n")
+    }
+    try { out.to_str()? } catch { _ => "" }
+}
+
+
+pub fn generate_kanban_markdown(tasks: [backlog_blood.types.Task], cfg: backlog_blood.types.BacklogConfig, timestamp: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(tasks.len() * 96 + 256)
+    out.push_str("# Kanban Board Export (powered by Backlog.md)\n")
+    out.push_str("Generated on: ${timestamp}\n")
+    out.push_str("Project: ${cfg.project_name}\n\n")
+
+    let statuses: Vec<str> = cfg.statuses.clone()
+    if statuses.len() == 0 {
+        out.push_str("No tasks found.\n")
+        return (try { out.to_str()? } catch { _ => "" })
+    }
+
+    let cols: Vec<Vec<u64>> = []
+    for st in statuses {
+        let col: Vec<u64> = []
+        for i in 0..tasks.len() {
+            if std.text.eq_ignore_ascii_case(tasks[i].status, st) {
+                col.push(i)
+            }
+        }
+        cols.push(col)
+    }
+
+    out.push_str("| ")
+    out.push_str(std.text.join(statuses.clone(), " | "))
+    out.push_str(" |\n| ")
+    let seps: Vec<str> = []
+    for _ in 0..statuses.len() { seps.push("---") }
+    out.push_str(std.text.join(seps, " | "))
+    out.push_str(" |\n")
+
+    let max_rows: u64 = 0
+    for c in cols {
+        if c.len() > max_rows { max_rows = c.len() }
+    }
+    if max_rows == 0 {
+        out.push_str("\nNo tasks found.\n")
+        return (try { out.to_str()? } catch { _ => "" })
+    }
+    for r in 0..max_rows {
+        out.push_str("| ")
+        for cidx in 0..cols.len() {
+            if cidx > 0 { out.push_str(" | ") }
+            if r < cols[cidx].len() {
+                let t = tasks[cols[cidx][r]]
+                out.push_str("**${std.text.ascii_upper_str(t.id)}** - ${t.title}")
+                if t.assignee.len() > 0 {
+                    out.push_str(" [")
+                    for ai in 0..t.assignee.len() {
+                        if ai > 0 { out.push_str(", ") }
+                        let a = t.assignee[ai]
+                        if a.starts_with("@") { out.push_str(a) } else { out.push_str("@${a}") }
+                    }
+                    out.push_byte(93)
+                }
+                if t.labels.len() > 0 {
+                    out.push_str("<br>*")
+                    for li in 0..t.labels.len() {
+                        if li > 0 { out.push_byte(32) }
+                        out.push_str("#${t.labels[li]}")
+                    }
+                    out.push_byte(42)
+                }
+            }
+        }
+        out.push_str(" |\n")
+    }
+    try { out.to_str()? } catch { _ => "" }
+}
+
+
+pub fn format_overview_plain(st: backlog_blood.types.ProjectStats, cfg: backlog_blood.types.BacklogConfig) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("${cfg.project_name} Overview\n")
+    out.push_str("==================================================\n")
+    out.push_str("Total tasks: ${std.text.show(st.total_tasks)} (active: ${std.text.show(st.active_tasks)}, archived: ${std.text.show(st.archived_tasks)})\n")
+    out.push_str("Completed: ${std.text.show(st.completed_tasks)} (${std.text.show(st.completion_rate)}%)\n")
+    out.push_str("Blocked: ${std.text.show(st.blocked_tasks)} | Overdue: ${std.text.show(st.overdue_tasks)}\n")
+    out.push_str("Drafts: ${std.text.show(st.draft_count)} | Docs: ${std.text.show(st.doc_count)} | Decisions: ${std.text.show(st.decision_count)} | Milestones: ${std.text.show(st.milestone_count)}\n\n")
+    out.push_str("By Status:\n")
+    for sc in st.status_counts {
+        out.push_str("  ${sc.name}: ${std.text.show(sc.count)}\n")
+    }
+    if st.priority_counts.len() > 0 {
+        out.push_str("\nBy Priority:\n")
+        for pc in st.priority_counts {
+            out.push_str("  ${pc.name}: ${std.text.show(pc.count)}\n")
+        }
+    }
+    try { out.to_str()? } catch { _ => "" }
+}
+
+
+pub fn format_config_list(cfg: backlog_blood.types.BacklogConfig) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("Configuration:\n")
+    out.push_str("  projectName: ${cfg.project_name}\n")
+    out.push_str("  defaultEditor: ${cfg.default_editor ?? "(not set)"}\n")
+    out.push_str("  defaultAssignee: [${std.text.join(cfg.default_assignee.clone(), ", ")}]\n")
+    out.push_str("  defaultStatus: ${cfg.default_status}\n")
+    out.push_str("  statuses: [${std.text.join(cfg.statuses.clone(), ", ")}]\n")
+    out.push_str("  decisionStatuses: [${std.text.join(cfg.decision_statuses.clone(), ", ")}]\n")
+    out.push_str("  labels: [${std.text.join(cfg.labels.clone(), ", ")}]\n")
+    out.push_str("  priorities: [${std.text.join(cfg.priorities.clone(), ", ")}]\n")
+    out.push_str("  types: [${std.text.join(cfg.types.clone(), ", ")}]\n")
+    out.push_str("  projects: [${std.text.join(cfg.projects.clone(), ", ")}]\n")
+    out.push_str("  definitionOfDone: [${std.text.join(cfg.definition_of_done.clone(), ", ")}]\n")
+    out.push_str("  dateFormat: ${cfg.date_format}\n")
+    out.push_str("  maxColumnWidth: ${std.text.show(cfg.max_column_width)}\n")
+    out.push_str("  autoOpenBrowser: ${if cfg.auto_open_browser { "true" } else { "false" }}\n")
+    let hec = match cfg.hide_empty_columns { .Some(h) => if h { "true" } else { "false" }, .None => "(not set)" }
+    out.push_str("  hideEmptyColumns: ${hec}\n")
+    let br = if cfg.board_rows.len() > 0 { backlog_blood.yaml_fm.serialize_board_rows_json(cfg.board_rows.view_of()) } else { "(not set)" }
+    out.push_str("  boardRows: ${br}\n")
+    out.push_str("  defaultPort: ${std.text.show(cfg.default_port)}\n")
+    out.push_str("  remoteOperations: ${if cfg.remote_operations { "true" } else { "false" }}\n")
+    out.push_str("  autoCommit: ${if cfg.auto_commit { "true" } else { "false" }}\n")
+    out.push_str("  filesystemOnly: ${if cfg.filesystem_only { "true" } else { "false" }}\n")
+    out.push_str("  bypassGitHooks: ${if cfg.bypass_git_hooks { "true" } else { "false" }}\n")
+    out.push_str("  checkActiveBranches: ${if cfg.check_active_branches { "true" } else { "false" }}\n")
+    out.push_str("  activeBranchDays: ${std.text.show(cfg.active_branch_days)}\n")
+    let z = match cfg.zero_padded_ids { .Some(n) => std.text.show(n), .None => "(disabled)" }
+    out.push_str("  zeroPaddedIds: ${z}\n")
+    out.push_str("  taskPrefix: ${cfg.task_prefix} (read-only)\n")
+    try { out.to_str()? } catch { _ => "" }
+}
+
+
+priv fn priority_rank(p: Option<str>) -> u64 {
+    match p {
+        .Some(v) => {
+            let l = std.text.ascii_lower_str(v.trim())
+            if l == "high" || l == "critical" { 0 }
+            else if l == "medium" { 1 }
+            else if l == "low" { 2 }
+            else { 3 }
+        }
+        .None => 4,
+    }
+}
+
+pub fn sort_tasks(mut tasks: Vec<backlog_blood.types.Task>, sort_mode: str) {
+    let mode = std.text.ascii_lower_str(sort_mode.trim())
+    tasks.sort_by { (a: backlog_blood.types.Task, b: backlog_blood.types.Task) -> std.Ordering =>
+        if mode == "id" {
+            let na = backlog_blood.store.extract_numeric_part(a.id)
+            let nb = backlog_blood.store.extract_numeric_part(b.id)
+            if na < nb { .Less } else if na > nb { .Greater } else { .Equal }
+        } else if mode == "priority" {
+            let pa = priority_rank(a.priority)
+            let pb = priority_rank(b.priority)
+            if pa < pb { .Less } else if pa > pb { .Greater }
+            else {
+                let na = backlog_blood.store.extract_numeric_part(a.id)
+                let nb = backlog_blood.store.extract_numeric_part(b.id)
+                if na < nb { .Less } else if na > nb { .Greater } else { .Equal }
+            }
+        } else if mode == "ordinal" {
+            let oa = a.ordinal ?? 9223372036854775807i64
+            let ob = b.ordinal ?? 9223372036854775807i64
+            if oa < ob { .Less } else if oa > ob { .Greater } else { .Equal }
+        } else {
+            let oa = a.ordinal ?? 9223372036854775807i64
+            let ob = b.ordinal ?? 9223372036854775807i64
+            if oa < ob { .Less } else if oa > ob { .Greater }
+            else {
+                let pa = priority_rank(a.priority)
+                let pb = priority_rank(b.priority)
+                if pa < pb { .Less } else if pa > pb { .Greater }
+                else {
+                    let na = backlog_blood.store.extract_numeric_part(a.id)
+                    let nb = backlog_blood.store.extract_numeric_part(b.id)
+                    if na < nb { .Less } else if na > nb { .Greater } else { .Equal }
+                }
+            }
+        }
+    }
+}
+
+pub fn is_task_ready(
+    t: backlog_blood.types.Task,
+    all_tasks: [backlog_blood.types.Task],
+    cfg: backlog_blood.types.BacklogConfig,
+) -> bool {
+    let first_status = if cfg.statuses.len() > 0 { cfg.statuses[0].clone() } else { "To Do" }
+    if !std.text.eq_ignore_ascii_case(t.status.trim(), first_status.trim()) {
+        return false
+    }
+    for dep in t.dependencies {
+        let resolved_done = false
+        for cand in all_tasks {
+            if backlog_blood.store.ids_match(cand.id, dep, cfg.task_prefix) {
+                if (cand.source is .Archived) || is_done_status(cand.status, cfg) {
+                    resolved_done = true
+                }
+                break
+            }
+        }
+        if !resolved_done { return false }
+    }
+    true
+}
+
+pub fn generate_milestone_board_markdown(
+    tasks: [backlog_blood.types.Task],
+    milestones: [backlog_blood.types.Milestone],
+    cfg: backlog_blood.types.BacklogConfig,
+    timestamp: str,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(512 + tasks.len() * 64)
+    out.push_str("# Milestone Kanban Board (powered by Backlog.md)\n")
+    out.push_str("Generated on: ${timestamp}\n")
+    out.push_str("Project: ${cfg.project_name}\n\n")
+    for m in milestones {
+        if m.archived { continue }
+        let mtasks: Vec<backlog_blood.types.Task> = []
+        for t in tasks {
+            if t.milestone is .Some(tm) {
+                if std.text.eq_ignore_ascii_case(tm, m.id) || std.text.eq_ignore_ascii_case(tm, m.title) {
+                    mtasks.push(t.clone())
+                }
+            }
+        }
+        out.push_str("## ${m.id}: ${m.title}\n\n")
+        if mtasks.len() == 0 {
+            out.push_str("No tasks assigned.\n\n")
+        } else {
+            out.push_str(generate_kanban_markdown(mtasks.view_of(), cfg, timestamp))
+            out.push_byte(10)
+        }
+    }
+    try { out.to_str()? } catch { _ => "" }
+}
+
+pub fn update_readme_board(readme_path: str, board_md: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let start_m = "<!-- BACKLOG.MD BOARD START -->"
+    let end_m = "<!-- BACKLOG.MD BOARD END -->"
+    let block = "${start_m}\n${board_md}\n${end_m}\n"
+    if !backlog_blood.store.fs_exists(readme_path) {
+        backlog_blood.store.atomic_write_text(readme_path, block)?
+        return
+    }
+    let existing = try { std.sys.Fs.read_text(readme_path)? } catch { _ => "" }
+    let s_pos = try { existing.find(start_m)? }
+    let e_pos = try { existing.find(end_m)? }
+    match (s_pos, e_pos) {
+        (.Ok(si), .Ok(ei)) => {
+            if ei >= si {
+                let after = ei + end_m.len()
+                let tail = if after < existing.len() { existing[after..existing.len()].clone() } else { "" }
+                let head = existing[0..si].clone()
+                backlog_blood.store.atomic_write_text(readme_path, "${head}${block}${tail.trim_start()}")?
+                return
+            }
+        }
+        _ => {}
+    }
+    backlog_blood.store.atomic_write_text(readme_path, "${existing}\n\n${block}")?
+}
+
+// =========================================================================
+// Versioned CLI --json formatters (schemaVersion: 1) matching Backlog.md
+// =========================================================================
+
+pub fn task_needs_feedback(t: backlog_blood.types.Task) -> bool {
+    for q in t.questions {
+        if q.answer is .None { return true }
+    }
+    false
+}
+
+pub fn write_dependency_graph_json(mut out: std.bytes.Bytes, t: backlog_blood.types.Task, all_tasks: [backlog_blood.types.Task], cfg: backlog_blood.types.BacklogConfig) {
+    out.push_str("{\"root\":")
+    json_escape_into(mut out, t.id)
+    out.push_str(",\"nodes\":[")
+    out.push_str("{\"id\":")
+    json_escape_into(mut out, t.id)
+    out.push_str(",\"title\":")
+    json_escape_into(mut out, t.title)
+    out.push_str(",\"status\":")
+    json_escape_into(mut out, t.status)
+    out.push_str(",\"state\":\"resolved\",\"completed\":")
+    out.push_str(if is_done_status(t.status, cfg) { "true" } else { "false" })
+    out.push_str(",\"dependencyDepth\":0,\"dependentDepth\":0}")
+    for dep in t.dependencies {
+        out.push_str(",{\"id\":")
+        json_escape_into(mut out, dep)
+        let found: Option<u64> = .None
+        for i in 0..all_tasks.len() {
+            if std.text.eq_ignore_ascii_case(all_tasks[i].id, dep) { found = .Some(i); break }
+        }
+        match found {
+            .Some(idx) => {
+                let dt = all_tasks[idx]
+                out.push_str(",\"title\":")
+                json_escape_into(mut out, dt.title)
+                out.push_str(",\"status\":")
+                json_escape_into(mut out, dt.status)
+                out.push_str(",\"state\":\"resolved\",\"completed\":")
+                out.push_str(if is_done_status(dt.status, cfg) { "true" } else { "false" })
+            }
+            .None => {
+                out.push_str(",\"title\":null,\"status\":null,\"state\":\"missing\"")
+            }
+        }
+        out.push_str(",\"dependencyDepth\":1,\"dependentDepth\":0}")
+    }
+    out.push_str("]}")
+}
+
+pub fn write_readiness_json(mut out: std.bytes.Bytes, t: backlog_blood.types.Task, all_tasks: [backlog_blood.types.Task], cfg: backlog_blood.types.BacklogConfig) {
+    let unmet: Vec<str> = []
+    for dep in t.dependencies {
+        let done = false
+        for cand in all_tasks {
+            if std.text.eq_ignore_ascii_case(cand.id, dep) {
+                if is_done_status(cand.status, cfg) { done = true }
+                break
+            }
+        }
+        if !done { unmet.push(dep.clone()) }
+    }
+    let ready = is_task_ready(t, all_tasks, cfg)
+    out.push_str("{\"isReady\":")
+    out.push_str(if ready { "true" } else { "false" })
+    out.push_str(",\"unmetDependencies\":")
+    json_str_array(mut out, unmet.view_of())
+    out.push_byte(125)
+}
+
+pub fn cli_task_summary_json(mut out: std.bytes.Bytes, t: backlog_blood.types.Task, all_tasks: [backlog_blood.types.Task], cfg: backlog_blood.types.BacklogConfig) {
+    let ac_done: u64 = 0
+    for ac in t.acceptance_criteria { if ac.checked { ac_done = ac_done + 1 } }
+    let ready = is_task_ready(t, all_tasks, cfg)
+    out.push_str("{\"id\":")
+    json_escape_into(mut out, t.id)
+    out.push_str(",\"title\":")
+    json_escape_into(mut out, t.title)
+    out.push_str(",\"status\":")
+    json_escape_into(mut out, t.status)
+    out.push_str(",\"archived\":")
+    out.push_str(if t.source is .Archived { "true" } else { "false" })
+    out.push_str(",\"type\":")
+    match t.task_type { .Some(v) => json_escape_into(mut out, v), .None => out.push_str("null") }
+    out.push_str(",\"priority\":")
+    match t.priority { .Some(v) => json_escape_into(mut out, v), .None => out.push_str("null") }
+    out.push_str(",\"project\":")
+    match t.project { .Some(v) => json_escape_into(mut out, v), .None => out.push_str("null") }
+    out.push_str(",\"assignees\":")
+    json_str_array(mut out, t.assignee.view_of())
+    out.push_str(",\"reporter\":")
+    match t.reporter { .Some(v) => json_escape_into(mut out, v), .None => out.push_str("null") }
+    out.push_str(",\"labels\":")
+    json_str_array(mut out, t.labels.view_of())
+    out.push_str(",\"milestone\":")
+    match t.milestone { .Some(v) => json_escape_into(mut out, v), .None => out.push_str("null") }
+    out.push_str(",\"parentTaskId\":")
+    match t.parent_task_id { .Some(v) => json_escape_into(mut out, v), .None => out.push_str("null") }
+    out.push_str(",\"acceptanceCriteriaCompleted\":")
+    out.push_u64(ac_done)
+    out.push_str(",\"acceptanceCriteriaCount\":")
+    out.push_u64(t.acceptance_criteria.len())
+    out.push_str(",\"dependencies\":")
+    json_str_array(mut out, t.dependencies.view_of())
+    out.push_str(",\"references\":")
+    json_str_array(mut out, t.references.view_of())
+    out.push_str(",\"modifiedFiles\":")
+    json_str_array(mut out, t.modified_files.view_of())
+    out.push_str(",\"ordinal\":")
+    match t.ordinal { .Some(v) => out.push_str(std.text.show(v)), .None => out.push_str("null") }
+    out.push_str(",\"createdAt\":")
+    json_escape_into(mut out, t.created_date)
+    out.push_str(",\"updatedAt\":")
+    match t.updated_date { .Some(v) => json_escape_into(mut out, v), .None => out.push_str("null") }
+    out.push_str(",\"dueDate\":")
+    match t.due_date { .Some(v) => json_escape_into(mut out, v), .None => out.push_str("null") }
+    out.push_str(",\"isReady\":")
+    out.push_str(if ready { "true" } else { "false" })
+    out.push_str(",\"needsFeedback\":")
+    out.push_str(if task_needs_feedback(t) { "true" } else { "false" })
+    out.push_byte(125)
+}
+
+pub fn cli_task_list_json(tasks: [backlog_blood.types.Task], all_tasks: [backlog_blood.types.Task], cfg: backlog_blood.types.BacklogConfig) -> str {
+    let out = std.bytes.Bytes.with_capacity(tasks.len() * 256 + 64)
+    out.push_str("{\"schemaVersion\":1,\"kind\":\"task-list\",\"tasks\":[")
+    for i in 0..tasks.len() {
+        if i > 0 { out.push_byte(44) }
+        cli_task_summary_json(mut out, tasks[i], all_tasks, cfg)
+    }
+    out.push_str("]}")
+    try { out.to_str()? } catch { _ => "{\"schemaVersion\":1,\"kind\":\"task-list\",\"tasks\":[]}" }
+}
+
+pub fn cli_draft_list_json(drafts: [backlog_blood.types.Task], all_tasks: [backlog_blood.types.Task], cfg: backlog_blood.types.BacklogConfig) -> str {
+    let out = std.bytes.Bytes.with_capacity(drafts.len() * 256 + 64)
+    out.push_str("{\"schemaVersion\":1,\"kind\":\"draft-list\",\"drafts\":[")
+    for i in 0..drafts.len() {
+        if i > 0 { out.push_byte(44) }
+        cli_task_summary_json(mut out, drafts[i], all_tasks, cfg)
+    }
+    out.push_str("]}")
+    try { out.to_str()? } catch { _ => "{\"schemaVersion\":1,\"kind\":\"draft-list\",\"drafts\":[]}" }
+}
+
+pub fn cli_decision_list_json(decs: [backlog_blood.types.Decision]) -> str {
+    let out = std.bytes.Bytes.with_capacity(decs.len() * 128 + 64)
+    out.push_str("{\"schemaVersion\":1,\"kind\":\"decision-list\",\"decisions\":[")
+    for i in 0..decs.len() {
+        if i > 0 { out.push_byte(44) }
+        let d = decs[i]
+        out.push_str("{\"id\":")
+        json_escape_into(mut out, d.id)
+        out.push_str(",\"title\":")
+        json_escape_into(mut out, d.title)
+        out.push_str(",\"date\":")
+        json_escape_into(mut out, d.date)
+        out.push_str(",\"status\":")
+        json_escape_into(mut out, d.status)
+        out.push_str(",\"supersededBy\":")
+        match d.superseded_by { .Some(s) => json_escape_into(mut out, s), .None => out.push_str("null") }
+        out.push_byte(125)
+    }
+    out.push_str("]}")
+    try { out.to_str()? } catch { _ => "{\"schemaVersion\":1,\"kind\":\"decision-list\",\"decisions\":[]}" }
+}
+
+pub fn cli_task_view_json(t: backlog_blood.types.Task, all_tasks: [backlog_blood.types.Task], cfg: backlog_blood.types.BacklogConfig) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    let ac_done: u64 = 0
+    for ac in t.acceptance_criteria { if ac.checked { ac_done = ac_done + 1 } }
+    let ready = is_task_ready(t, all_tasks, cfg)
+    out.push_str("{\"schemaVersion\":1,\"kind\":\"task-view\",\"task\":{")
+    out.push_str("\"id\":")
+    json_escape_into(mut out, t.id)
+    out.push_str(",\"title\":")
+    json_escape_into(mut out, t.title)
+    out.push_str(",\"status\":")
+    json_escape_into(mut out, t.status)
+    out.push_str(",\"archived\":")
+    out.push_str(if t.source is .Archived { "true" } else { "false" })
+    out.push_str(",\"type\":")
+    match t.task_type { .Some(v) => json_escape_into(mut out, v), .None => out.push_str("null") }
+    out.push_str(",\"priority\":")
+    match t.priority { .Some(v) => json_escape_into(mut out, v), .None => out.push_str("null") }
+    out.push_str(",\"project\":")
+    match t.project { .Some(v) => json_escape_into(mut out, v), .None => out.push_str("null") }
+    out.push_str(",\"assignees\":")
+    json_str_array(mut out, t.assignee.view_of())
+    out.push_str(",\"reporter\":")
+    match t.reporter { .Some(v) => json_escape_into(mut out, v), .None => out.push_str("null") }
+    out.push_str(",\"labels\":")
+    json_str_array(mut out, t.labels.view_of())
+    out.push_str(",\"milestone\":")
+    match t.milestone { .Some(v) => json_escape_into(mut out, v), .None => out.push_str("null") }
+    out.push_str(",\"parentTaskId\":")
+    match t.parent_task_id { .Some(v) => json_escape_into(mut out, v), .None => out.push_str("null") }
+    out.push_str(",\"subtasks\":")
+    json_str_array(mut out, t.subtasks.view_of())
+    out.push_str(",\"acceptanceCriteriaCompleted\":")
+    out.push_u64(ac_done)
+    out.push_str(",\"acceptanceCriteriaCount\":")
+    out.push_u64(t.acceptance_criteria.len())
+    out.push_str(",\"dependencies\":")
+    json_str_array(mut out, t.dependencies.view_of())
+    out.push_str(",\"references\":")
+    json_str_array(mut out, t.references.view_of())
+    out.push_str(",\"documentation\":")
+    json_str_array(mut out, t.documentation.view_of())
+    out.push_str(",\"modifiedFiles\":")
+    json_str_array(mut out, t.modified_files.view_of())
+    out.push_str(",\"ordinal\":")
+    match t.ordinal { .Some(v) => out.push_str(std.text.show(v)), .None => out.push_str("null") }
+    out.push_str(",\"createdAt\":")
+    json_escape_into(mut out, t.created_date)
+    out.push_str(",\"updatedAt\":")
+    match t.updated_date { .Some(v) => json_escape_into(mut out, v), .None => out.push_str("null") }
+    out.push_str(",\"dueDate\":")
+    match t.due_date { .Some(v) => json_escape_into(mut out, v), .None => out.push_str("null") }
+    out.push_str(",\"isReady\":")
+    out.push_str(if ready { "true" } else { "false" })
+    out.push_str(",\"needsFeedback\":")
+    out.push_str(if task_needs_feedback(t) { "true" } else { "false" })
+    out.push_str(",\"path\":")
+    json_escape_into(mut out, t.file_path)
+    out.push_str(",\"description\":")
+    json_escape_into(mut out, t.description)
+    out.push_str(",\"implementationPlan\":")
+    match t.implementation_plan { .Some(v) => json_escape_into(mut out, v), .None => out.push_str("null") }
+    out.push_str(",\"implementationNotes\":")
+    match t.implementation_notes { .Some(v) => json_escape_into(mut out, v), .None => out.push_str("null") }
+    out.push_str(",\"finalSummary\":")
+    match t.final_summary { .Some(v) => json_escape_into(mut out, v), .None => out.push_str("null") }
+    out.push_str(",\"acceptanceCriteria\":[")
+    for i in 0..t.acceptance_criteria.len() {
+        if i > 0 { out.push_byte(44) }
+        out.push_str("{\"index\":")
+        out.push_u64(t.acceptance_criteria[i].index)
+        out.push_str(",\"text\":")
+        json_escape_into(mut out, t.acceptance_criteria[i].text)
+        out.push_str(",\"checked\":")
+        out.push_str(if t.acceptance_criteria[i].checked { "true}" } else { "false}" })
+    }
+    out.push_str("],\"definitionOfDone\":[")
+    for i in 0..t.definition_of_done.len() {
+        if i > 0 { out.push_byte(44) }
+        out.push_str("{\"index\":")
+        out.push_u64(t.definition_of_done[i].index)
+        out.push_str(",\"text\":")
+        json_escape_into(mut out, t.definition_of_done[i].text)
+        out.push_str(",\"checked\":")
+        out.push_str(if t.definition_of_done[i].checked { "true}" } else { "false}" })
+    }
+    out.push_str("],\"comments\":[")
+    for i in 0..t.comments.len() {
+        if i > 0 { out.push_byte(44) }
+        let c = t.comments[i]
+        out.push_str("{\"index\":")
+        out.push_u64(c.index)
+        out.push_str(",\"body\":")
+        json_escape_into(mut out, c.body)
+        out.push_str(",\"createdDate\":")
+        json_escape_into(mut out, c.created_date)
+        out.push_str(",\"author\":")
+        match c.author { .Some(a) => json_escape_into(mut out, a), .None => out.push_str("null") }
+        out.push_byte(125)
+    }
+    out.push_str("],\"questions\":[")
+    for i in 0..t.questions.len() {
+        if i > 0 { out.push_byte(44) }
+        let q = t.questions[i]
+        out.push_str("{\"index\":")
+        out.push_u64(q.index)
+        out.push_str(",\"body\":")
+        json_escape_into(mut out, q.body)
+        out.push_str(",\"createdDate\":")
+        json_escape_into(mut out, q.created_date)
+        out.push_str(",\"author\":")
+        match q.author { .Some(a) => json_escape_into(mut out, a), .None => out.push_str("null") }
+        out.push_str(",\"answer\":")
+        match q.answer {
+            .Some(ans) => {
+                out.push_str("{\"body\":")
+                json_escape_into(mut out, ans.body)
+                out.push_str(",\"createdDate\":")
+                json_escape_into(mut out, ans.created_date)
+                out.push_str(",\"author\":")
+                match ans.author { .Some(a) => json_escape_into(mut out, a), .None => out.push_str("null") }
+                out.push_byte(125)
+            }
+            .None => out.push_str("null"),
+        }
+        out.push_str(",\"decisionId\":")
+        match q.decision_id { .Some(d) => json_escape_into(mut out, d), .None => out.push_str("null") }
+        out.push_byte(125)
+    }
+    out.push_str("],\"dependencyGraph\":")
+    write_dependency_graph_json(mut out, t, all_tasks, cfg)
+    out.push_str(",\"readiness\":")
+    write_readiness_json(mut out, t, all_tasks, cfg)
+    out.push_str("}}")
+    try { out.to_str()? } catch { _ => "{\"schemaVersion\":1,\"kind\":\"task-view\",\"task\":null}" }
+}
+
+pub fn cli_search_json(
+    hits: [backlog_blood.types.SearchResult],
+    tasks: [backlog_blood.types.Task],
+    docs: [backlog_blood.types.Document],
+    decs: [backlog_blood.types.Decision],
+    cfg: backlog_blood.types.BacklogConfig,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(hits.len() * 256 + 64)
+    out.push_str("{\"schemaVersion\":1,\"kind\":\"search\",\"results\":[")
+    for i in 0..hits.len() {
+        if i > 0 { out.push_byte(44) }
+        let r = hits[i]
+        out.push_str("{\"type\":")
+        match r.kind {
+            .Task => {
+                out.push_str("\"task\",\"data\":")
+                let found: Option<u64> = .None
+                for j in 0..tasks.len() {
+                    if std.text.eq_ignore_ascii_case(tasks[j].id, r.id) { found = .Some(j); break }
+                }
+                match found {
+                    .Some(j) => cli_task_summary_json(mut out, tasks[j], tasks, cfg),
+                    .None => { out.push_str("{\"id\":"); json_escape_into(mut out, r.id); out.push_str(",\"title\":"); json_escape_into(mut out, r.title); out.push_byte(125) }
+                }
+            }
+            .Draft => {
+                out.push_str("\"draft\",\"data\":{\"id\":")
+                json_escape_into(mut out, r.id)
+                out.push_str(",\"title\":")
+                json_escape_into(mut out, r.title)
+                out.push_byte(125)
+            }
+            .Document => {
+                out.push_str("\"document\",\"data\":")
+                let found: Option<u64> = .None
+                for j in 0..docs.len() {
+                    if std.text.eq_ignore_ascii_case(docs[j].id, r.id) { found = .Some(j); break }
+                }
+                match found {
+                    .Some(j) => doc_to_json(mut out, docs[j]),
+                    .None => { out.push_str("{\"id\":"); json_escape_into(mut out, r.id); out.push_str(",\"title\":"); json_escape_into(mut out, r.title); out.push_byte(125) }
+                }
+            }
+            .Decision => {
+                out.push_str("\"decision\",\"data\":")
+                let found: Option<u64> = .None
+                for j in 0..decs.len() {
+                    if std.text.eq_ignore_ascii_case(decs[j].id, r.id) { found = .Some(j); break }
+                }
+                match found {
+                    .Some(j) => decision_to_json(mut out, decs[j]),
+                    .None => { out.push_str("{\"id\":"); json_escape_into(mut out, r.id); out.push_str(",\"title\":"); json_escape_into(mut out, r.title); out.push_byte(125) }
+                }
+            }
+        }
+        out.push_byte(125)
+    }
+    out.push_str("]}")
+    try { out.to_str()? } catch { _ => "{\"schemaVersion\":1,\"kind\":\"search\",\"results\":[]}" }
+}
+
+pub fn cli_workspace_list_json(ws: backlog_blood.types.WorkspaceConfig, base_root: str) -> str needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"schemaVersion\":1,\"kind\":\"workspace-list\",\"projects\":[")
+    for i in 0..ws.projects.len() {
+        if i > 0 { out.push_byte(44) }
+        let p = ws.projects[i]
+        let pdir = if p.path.starts_with("/") { p.path.clone() } else { std.path.join(base_root, p.path) }
+        out.push_str("{\"id\":")
+        json_escape_into(mut out, p.key)
+        out.push_str(",\"path\":")
+        json_escape_into(mut out, pdir)
+        let n_active: u64 = try {
+            let pst = backlog_blood.store.ProjectStore.open(pdir)?
+            pst.load_active_tasks().len()
+        } catch { _ => 0u64 }
+        out.push_str(",\"activeTaskCount\":")
+        out.push_u64(n_active)
+        out.push_byte(125)
+    }
+    out.push_str("]}")
+    try { out.to_str()? } catch { _ => "{\"schemaVersion\":1,\"kind\":\"workspace-list\",\"projects\":[]}" }
+}

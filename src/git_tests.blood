@@ -1,0 +1,59 @@
+namespace backlog_blood.git_ops
+
+priv fn run_git(cwd: str, args: [str]) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.Command {
+        program: "git",
+        args: args.to_vec(),
+        cwd: cwd.clone(),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 0,
+    }
+    let _ = std.sys.Process.run(cmd)?
+}
+
+test "cross-branch task loading discovers branch-only tasks natively" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("backlog_git_test_")?
+        defer { try { tmp.close()? } catch { _ => () } }
+        let root = tmp.path().clone()
+
+        run_git(root, ["init", "-b", "main"])?
+        run_git(root, ["config", "user.name", "Test"])?
+        run_git(root, ["config", "user.email", "test@example.com"])?
+
+        let st = backlog_blood.store.init_project(root, "GitDemo", "backlog", "task", 6420, .None, true, 30, false, false, .None)?
+        let t1 = backlog_blood.types.Task {
+            id: "TASK-1",
+            title: "Main branch task",
+            status: "To Do",
+            created_date: "2026-12-30",
+        }
+        let _ = st.save_task(move t1)?
+        run_git(root, ["add", "."])?
+        run_git(root, ["commit", "-m", "init main"])?
+
+        run_git(root, ["checkout", "-b", "feature/branch-a"])?
+        let t2 = backlog_blood.types.Task {
+            id: "TASK-2",
+            title: "Feature branch task",
+            status: "In Progress",
+            created_date: "2026-12-30",
+        }
+        let _ = st.save_task(move t2)?
+        run_git(root, ["add", "."])?
+        run_git(root, ["commit", "-m", "add branch task"])?
+
+        run_git(root, ["checkout", "main"])?
+        let local = st.load_active_tasks()
+        assert local.len() == 1
+
+        let res = load_cross_branch_tasks(st, local.view_of(), true, 30)
+        assert res.branches_checked >= 1
+        assert res.branch_tasks_loaded == 1
+        assert res.tasks.len() == 2
+        assert res.tasks[1].id == "TASK-2"
+        assert res.tasks[1].source is .LocalBranch
+        assert res.tasks[1].branch == .Some("feature/branch-a")
+    }
+}

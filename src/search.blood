@@ -1,0 +1,206 @@
+namespace backlog_blood.search
+
+// Weighted full-text & fuzzy search engine built on Blood's `fuzzy` package.
+
+pub struct SearchOptions {
+    query: str = ""
+    include_tasks: bool = true
+    include_archived: bool = true
+    include_drafts: bool = false
+    include_docs: bool = true
+    include_decisions: bool = true
+    status_filter: Option<str> = .None
+    priority_filter: Option<str> = .None
+    label_filter: Option<str> = .None
+    assignee_filter: Option<str> = .None
+    milestone_filter: Option<str> = .None
+    limit: u64 = 50
+}
+
+priv fn score_field(mut matcher: fuzzy.Matcher, query_low: str, text: str, weight: f64) -> f64 {
+    if query_low.len() == 0 || text.len() == 0 { return 0.0 }
+    let tlow = std.text.ascii_lower_str(text)
+    if tlow == query_low {
+        return 1.0 * weight
+    }
+    if tlow.contains(query_low) {
+        let bonus = if tlow.starts_with(query_low) { 0.95 } else { 0.85 }
+        return bonus * weight
+    }
+    let sc = matcher.score_only(std.bytes.of_str(query_low).view_of(), std.bytes.of_str(tlow).view_of())
+    match sc {
+        .Some(raw) => {
+            if raw <= 0 { 0.0 }
+            else {
+                let norm = std.num.min(raw.to_f64() / (query_low.len().to_f64() * 24.0 + 40.0), 0.75)
+                norm * weight
+            }
+        }
+        .None => 0.0,
+    }
+}
+
+pub fn score_task(mut matcher: fuzzy.Matcher, query_low: str, t: backlog_blood.types.Task) -> f64 {
+    if query_low.len() == 0 { return 1.0 }
+    let best: f64 = 0.0
+    let s_id = score_field(mut matcher, query_low, t.id, 1.0)
+    if s_id > best { best = s_id }
+    let s_title = score_field(mut matcher, query_low, t.title, 0.95)
+    if s_title > best { best = s_title }
+    for lbl in t.labels {
+        let s_lbl = score_field(mut matcher, query_low, lbl, 0.65)
+        if s_lbl > best { best = s_lbl }
+    }
+    let s_desc = score_field(mut matcher, query_low, t.description, 0.55)
+    if s_desc > best { best = s_desc }
+    if t.implementation_notes is .Some(n) {
+        let s_n = score_field(mut matcher, query_low, n, 0.35)
+        if s_n > best { best = s_n }
+    }
+    if t.final_summary is .Some(f) {
+        let s_f = score_field(mut matcher, query_low, f, 0.35)
+        if s_f > best { best = s_f }
+    }
+    for ac in t.acceptance_criteria {
+        let s_ac = score_field(mut matcher, query_low, ac.text, 0.30)
+        if s_ac > best { best = s_ac }
+    }
+    best
+}
+
+pub fn task_matches_filters(t: backlog_blood.types.Task, opts: SearchOptions) -> bool {
+    if opts.status_filter is .Some(sf) {
+        if !std.text.eq_ignore_ascii_case(t.status, sf) { return false }
+    }
+    if opts.priority_filter is .Some(pf) {
+        match t.priority {
+            .Some(tp) => { if !std.text.eq_ignore_ascii_case(tp, pf) { return false } }
+            .None => { return false }
+        }
+    }
+    if opts.label_filter is .Some(lf) {
+        let hit = false
+        for l in t.labels {
+            if std.text.eq_ignore_ascii_case(l, lf) { hit = true; break }
+        }
+        if !hit { return false }
+    }
+    if opts.assignee_filter is .Some(af) {
+        let target = if af.starts_with("@") { af } else { "@${af}" }
+        let hit = false
+        for a in t.assignee {
+            let norm = if a.starts_with("@") { a.clone() } else { "@${a}" }
+            if std.text.eq_ignore_ascii_case(norm, target) { hit = true; break }
+        }
+        if !hit { return false }
+    }
+    if opts.milestone_filter is .Some(mf) {
+        match t.milestone {
+            .Some(tm) => { if !std.text.eq_ignore_ascii_case(tm, mf) { return false } }
+            .None => { return false }
+        }
+    }
+    true
+}
+
+pub fn run_search(
+    tasks: [backlog_blood.types.Task],
+    drafts: [backlog_blood.types.Task],
+    docs: [backlog_blood.types.Document],
+    decisions: [backlog_blood.types.Decision],
+    opts: SearchOptions,
+) -> Vec<backlog_blood.types.SearchResult> {
+    let matcher = fuzzy.Matcher.new(.Insensitive)
+    let qlow = std.text.ascii_lower_str(opts.query.trim())
+    let results: Vec<backlog_blood.types.SearchResult> = []
+
+    if opts.include_tasks {
+        for t in tasks {
+            if !opts.include_archived && t.source is .Archived { continue }
+            if !task_matches_filters(t, opts) { continue }
+            let sc = score_task(mut matcher, qlow, t)
+            if sc > 0.08 {
+                results.push(backlog_blood.types.SearchResult {
+                    kind: .Task,
+                    id: t.id.clone(),
+                    title: t.title.clone(),
+                    status: t.status.clone(),
+                    priority: t.priority.clone(),
+                    labels: t.labels.clone(),
+                    score: sc,
+                    file_path: t.file_path.clone(),
+                    source: t.source,
+                })
+            }
+        }
+    }
+
+    if opts.include_drafts {
+        for d in drafts {
+            let sc = score_task(mut matcher, qlow, d)
+            if sc > 0.08 {
+                results.push(backlog_blood.types.SearchResult {
+                    kind: .Draft,
+                    id: d.id.clone(),
+                    title: d.title.clone(),
+                    status: d.status.clone(),
+                    priority: d.priority.clone(),
+                    labels: d.labels.clone(),
+                    score: sc,
+                    file_path: d.file_path.clone(),
+                    source: .Local,
+                })
+            }
+        }
+    }
+
+    if opts.include_docs {
+        for doc in docs {
+            let s1 = score_field(mut matcher, qlow, doc.id, 1.0)
+            let s2 = score_field(mut matcher, qlow, doc.title, 0.90)
+            let s3 = score_field(mut matcher, qlow, doc.raw_content, 0.45)
+            let sc = std.num.max(s1, std.num.max(s2, s3))
+            if sc > 0.08 {
+                results.push(backlog_blood.types.SearchResult {
+                    kind: .Document,
+                    id: doc.id.clone(),
+                    title: doc.title.clone(),
+                    status: doc.doc_type.clone(),
+                    score: sc,
+                    file_path: doc.file_path.clone(),
+                })
+            }
+        }
+    }
+
+    if opts.include_decisions {
+        for dec in decisions {
+            let s1 = score_field(mut matcher, qlow, dec.id, 1.0)
+            let s2 = score_field(mut matcher, qlow, dec.title, 0.90)
+            let s3 = score_field(mut matcher, qlow, dec.raw_content, 0.45)
+            let sc = std.num.max(s1, std.num.max(s2, s3))
+            if sc > 0.08 {
+                results.push(backlog_blood.types.SearchResult {
+                    kind: .Decision,
+                    id: dec.id.clone(),
+                    title: dec.title.clone(),
+                    status: dec.status.clone(),
+                    score: sc,
+                    file_path: dec.file_path.clone(),
+                })
+            }
+        }
+    }
+
+    // Sort descending by score
+    results.sort_by { (a: backlog_blood.types.SearchResult, b: backlog_blood.types.SearchResult) -> std.Ordering =>
+        if a.score > b.score { .Less }
+        else if a.score < b.score { .Greater }
+        else { .Equal }
+    }
+
+    if opts.limit > 0 && results.len() > opts.limit {
+        results.truncate(opts.limit)
+    }
+    results
+}

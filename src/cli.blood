@@ -1,0 +1,1683 @@
+namespace backlog_blood.cli
+
+// Full CLI dispatcher matching Backlog.md v0.1.0 command surface.
+
+priv fn print_out(s: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(s).view_of())?
+    } catch { _ => () }
+}
+
+priv fn print_err(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+priv fn has_flag(args: [str], flag: str) -> bool {
+    for a in args {
+        if a == flag { return true }
+    }
+    false
+}
+
+priv fn flag_val(args: [str], short_f: str, long_f: str) -> Option<str> {
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if (short_f.len() > 0 && a == short_f) || (long_f.len() > 0 && a == long_f) {
+            if i + 1 < args.len() {
+                return .Some(args[i + 1].clone())
+            }
+        }
+        if long_f.len() > 0 && a.starts_with("${long_f}=") {
+            return .Some(a[long_f.len() + 1..a.len()].clone())
+        }
+        i = i + 1
+    }
+    .None
+}
+
+priv fn flag_vals(args: [str], short_f: str, long_f: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if (short_f.len() > 0 && a == short_f) || (long_f.len() > 0 && a == long_f) {
+            if i + 1 < args.len() {
+                out.push(args[i + 1].clone())
+                i = i + 2
+                continue
+            }
+        } else if long_f.len() > 0 && a.starts_with("${long_f}=") {
+            out.push(a[long_f.len() + 1..a.len()].clone())
+        }
+        i = i + 1
+    }
+    out
+}
+
+priv fn positional_args(args: [str], start: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = start
+    while i < args.len() {
+        let a = args[i]
+        if a == "--" {
+            let j = i + 1
+            while j < args.len() {
+                out.push(args[j].clone())
+                j = j + 1
+            }
+            break
+        }
+        if a == "--plain" || a == "--json" || a == "--fix" || a == "--dry-run" || a == "--yes"
+            || a == "--no-open" || a == "--non-interactive" || a == "--list" || a == "--check-branches"
+            || a == "--no-dod-defaults" || a == "--update-instructions" || a == "-h" || a == "--help"
+            || a == "-v" || a == "--version" || a == "--ready" || a == "--has-questions"
+            || a == "--count" || a == "--clear-due-date" || a == "--clear-milestone"
+            || a == "--clear-labels" || a == "--clear-ac" || a == "--clear-deps"
+            || a == "--clear-final-summary" || a == "--milestones"
+            || a == "--readme" || a == "--vertical" || a == "--force"
+            || a == "--defaults" || a == "--no-git" || a == "--draft"
+            || a == "--needs-feedback" || a == "--unassigned" || a == "--watch"
+            || a == "--clear-refs" || a == "--clear-docs" || a == "--show-completed"
+            || a == "--tasks" || a == "--docs" || a == "--decisions" || a == "--debug" {
+            i = i + 1
+            continue
+        }
+        if a.starts_with("-") {
+            // Skip value for known value flags
+            if a == "-d" || a == "--description" || a == "--desc" || a == "-s" || a == "--status"
+                || a == "-a" || a == "--assignee" || a == "-l" || a == "--labels" || a == "--label"
+                || a == "--add-label" || a == "--remove-label" || a == "--priority"
+                || a == "--type" || a == "--project" || a == "--milestone" || a == "-m" || a == "--due-date"
+                || a == "--ac" || a == "--acceptance-criteria" || a == "--dod" || a == "--plan"
+                || a == "--notes" || a == "--final-summary" || a == "--dep" || a == "--depends-on"
+                || a == "--parent" || a == "--check-ac" || a == "--uncheck-ac" || a == "--remove-ac"
+                || a == "--check-dod" || a == "--uncheck-dod" || a == "--remove-dod"
+                || a == "--comment" || a == "--comment-author" || a == "--append-plan"
+                || a == "--append-notes" || a == "--append-final-summary" || a == "--ordinal"
+                || a == "--limit" || a == "--max-count" || a == "--skip" || a == "--sort"
+                || a == "--search" || a == "--filter" || a == "--layout"
+                || a == "-p" || a == "--port" || a == "--host" || a == "--backlog-dir"
+                || a == "--task-prefix" || a == "--default-editor" || a == "--file"
+                || a == "--workspace-project" || a == "--workspace-file" || a == "--age"
+                || a == "--author" || a == "--title" || a == "-t" || a == "--export-version"
+                || a == "--agent-instructions" || a == "--include-remote" || a == "--branch-days"
+                || a == "--bypass-git-hooks" || a == "--zero-padded-ids" || a == "--auto-open-browser"
+                || a == "--install-claude-agent" || a == "--integration-mode" || a == "--config-location"
+                || a == "--web-port" || a == "--ref" || a == "--add-ref" || a == "--remove-ref"
+                || a == "--doc" || a == "--add-doc" || a == "--remove-doc" || a == "--modified-file"
+                || a == "--exclude-status" || a == "--task-type" || a == "--decision" || a == "--path"
+                || a == "--context" || a == "--consequences" || a == "--alternatives"
+                || a == "--superseded-by" || a == "--reassign-to" || a == "--task-handling"
+                || a == "--cwd" || a == "--shell" {
+                i = i + 2
+                continue
+            }
+            i = i + 1
+            continue
+        }
+        out.push(a.clone())
+        i = i + 1
+    }
+    out
+}
+
+priv fn cfg_bool(b: bool) -> str {
+    if b { "true" } else { "false" }
+}
+
+priv fn cfg_list(xs: [str]) -> str {
+    "[${std.text.join(xs.to_vec(), ", ")}]"
+}
+
+priv fn parse_cfg_list(raw: str) -> Vec<str> {
+    let t = raw.trim()
+    if t.starts_with("[") {
+        backlog_blood.yaml_fm.parse_flow_list(t[0..t.len()])
+    } else {
+        split_csv([t])
+    }
+}
+
+priv fn split_csv(items: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items {
+        for part in item.split(",") {
+            let t = part.trim()
+            if t.len() > 0 { out.push(t) }
+        }
+    }
+    out
+}
+
+pub fn help_text() -> str {
+    r#"Usage: backlog [options] [command]
+
+Backlog.md - Project management CLI (Blood port 0.1.0)
+
+Options:
+  --workspace-project <key>       run in workspace project
+  --workspace-file <path>         workspace manifest path
+  -v, --version                   display version number
+  -h, --help                      display help for command
+
+Commands:
+  init [options] [projectName]    initialize backlog project
+  task|tasks [options] [taskId]   manage tasks (create, list, view, edit, archive, restore, delete, demote)
+  search [options] [query]        search tasks, documents, and decisions
+  draft [options] [taskId]        manage drafts (create, list, view, edit, promote)
+  milestone|milestones            manage milestones (list, add, remove, archive)
+  board [options]                 display Kanban board (TUI or export)
+  doc                             manage documents (list, view, create)
+  decision                        manage decisions (list, view, create, edit)
+  agents [options]                manage Backlog.md nudge in agent instruction files
+  config                          manage configuration (list, get, set)
+  doctor [options]                diagnose duplicate IDs and dependency issues
+  cleanup                         archive completed tasks
+  browser [options]               open web interface or export static site
+  overview                        display project statistics and metrics
+  workspace                       manage multi-project workspace
+  completion                      shell completion scripts
+  instructions [guide]            show Backlog.md workflow instructions
+  mcp start                       start MCP stdio server
+"#
+}
+
+priv fn subcommand_help(cmd: str) -> str {
+    if cmd == "init" {
+        return "Usage: backlog init [options] [projectName]\n\nOptions:\n  --backlog-dir <dir>       backlog directory name (default: backlog)\n  --task-prefix <prefix>    task ID prefix (default: task)\n  --web-port <port>         default browser server port (default: 6420)\n  --default-editor <cmd>    default editor command\n"
+    }
+    if cmd == "task" || cmd == "tasks" {
+        return "Usage: backlog task|tasks [options] [command] [taskId]\n\nCommands:\n  list [options]            list tasks grouped by status\n  create [options] <title>  create a new task\n  view <taskId>             view task details\n  edit [options] <taskId>   edit one or more tasks\n  archive <taskId>          archive a task\n  restore <taskId>          restore an archived task\n  delete <taskId>           permanently delete a task\n  demote <taskId>           demote a task to drafts\n  ask <taskId> <question>   add a question to a task\n  answer <taskId> <idx> <a> answer a task question\n  promote-answer <id> <idx> promote an answered question to a decision\n"
+    }
+    if cmd == "draft" {
+        return "Usage: backlog draft [command] [draftId]\n\nCommands:\n  list                      list drafts\n  create [options] <title>  create a draft\n  view <draftId>            view a draft\n  edit [options] <draftId>  edit a draft\n  promote <draftId>         promote a draft to a task\n  archive <draftId>         archive a draft\n  restore <draftId>         restore an archived draft\n  delete <draftId>          delete a draft\n"
+    }
+    if cmd == "doc" {
+        return "Usage: backlog doc [command] [docId]\n\nCommands:\n  list                      list documents\n  create [options] <title>  create a document\n  view <docId>              view a document\n  edit [options] <docId>    edit a document\n  archive <docId>           archive a document\n  restore <docId>           restore an archived document\n  delete <docId>            delete a document\n"
+    }
+    if cmd == "decision" {
+        return "Usage: backlog decision [command] [decisionId]\n\nCommands:\n  list                      list decisions\n  create [options] <title>  create a decision\n  view <decisionId>         view a decision\n  edit [options] <id>       edit a decision\n  archive <decisionId>      archive a decision\n  restore <decisionId>      restore an archived decision\n  delete <decisionId>       delete a decision\n"
+    }
+    if cmd == "milestone" || cmd == "milestones" {
+        return "Usage: backlog milestone|milestones [command]\n\nCommands:\n  list                      list milestones\n  add <title>               create a milestone\n  remove <id>               delete a milestone\n  archive <id>              archive a milestone\n"
+    }
+    if cmd == "board" {
+        return "Usage: backlog board [command] [options]\n\nCommands:\n  view                      open interactive Kanban board TUI\n  export [path]             export Kanban board markdown (--milestones, --readme, --force)\n"
+    }
+    if cmd == "browser" {
+        return "Usage: backlog browser [options] | export <outDir>\n\nOptions:\n  -p, --port <port>         port to bind (default: config default_port)\n  --host <host>             hostname to bind (default: config browser_hostname)\n  --no-open                 do not auto-open the browser window\n"
+    }
+    if cmd == "search" {
+        return "Usage: backlog search [options] <query>\n\nOptions:\n  --plain                   plain text output\n  --json                    JSON output\n  --type <kind>             filter by task, doc, or decision\n"
+    }
+    if cmd == "config" {
+        return "Usage: backlog config [list | get <key> | set <key> <value>]\n"
+    }
+    if cmd == "doctor" {
+        return "Usage: backlog doctor [--fix] [--json]\n"
+    }
+    if cmd == "cleanup" {
+        return "Usage: backlog cleanup [--dry-run]\n"
+    }
+    if cmd == "overview" {
+        return "Usage: backlog overview [--json]\n"
+    }
+    if cmd == "agents" {
+        return "Usage: backlog agents [--update-instructions]\n"
+    }
+    if cmd == "workspace" {
+        return "Usage: backlog workspace [list | browse | decision promote <key> <id>]\n"
+    }
+    if cmd == "completion" {
+        return "Usage: backlog completion [bash | zsh | fish]\n"
+    }
+    if cmd == "instructions" {
+        return "Usage: backlog instructions [--list | <guide>]\n"
+    }
+    if cmd == "mcp" {
+        return "Usage: backlog mcp start\n"
+    }
+    help_text()
+}
+
+priv fn is_interactive_tty() -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
+}
+
+priv fn welcome_banner() -> str {
+    r#"██████╗  █████╗  █████╗ ██╗  ██╗██╗      █████╗  ██████╗    ███╗   ███╗██████╗
+██╔══██╗██╔══██╗██╔══██╗██║ ██╔╝██║     ██╔══██╗██╔════╝    ████╗ ████║██╔══██╗
+██████╦╝███████║██║  ╚═╝█████═╝ ██║     ██║  ██║██║  ██╗    ██╔████╔██║██║  ██║
+██╔══██╗██╔══██║██║  ██╗██╔═██╗ ██║     ██║  ██║██║  ╚██╗   ██║╚██╔╝██║██║  ██║
+██████╦╝██║  ██║╚█████╔╝██║ ╚██╗███████╗╚█████╔╝╚██████╔╝██╗██║ ╚═╝ ██║██████╔╝
+╚═════╝ ╚═╝  ╚═╝ ╚════╝ ╚═╝  ╚═╝╚══════╝ ╚════╝  ╚═════╝ ╚═╝╚═╝     ╚═╝╚═════╝
+
+Backlog.md v0.1.0
+
+Common workflow:
+  backlog search "query" --plain                 Search tasks, docs, and decisions
+  backlog task list --plain                      List tasks
+  backlog task view BACK-123 --plain             Read task context
+  backlog task create "Title" -d "Description"   Create a task
+  backlog board                                  Open the TUI Kanban board
+"#
+}
+
+pub fn run(raw_args: [str]) -> u8 needs { std.sys.Host, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    if raw_args.len() == 0 {
+        print_out(welcome_banner())
+        return 0
+    }
+    let first = raw_args[0]
+    if first == "-v" || first == "--version" {
+        print_out("0.1.0\n")
+        return 0
+    }
+    if first == "-h" || first == "--help" || first == "help" {
+        print_out(help_text())
+        return 0
+    }
+
+    let base_root = backlog_blood.store.get_cwd()
+    let root = base_root.clone()
+    let ws_file = flag_val(raw_args, "", "--workspace-file") ?? std.path.join(base_root, "backlog-workspace.yml")
+    if flag_val(raw_args, "", "--workspace-project") is .Some(wkey) {
+        let ws = try { backlog_blood.store.load_workspace(ws_file)? } catch {
+            e => { print_err("${e.message}\n"); return 1 }
+        }
+        let matched = false
+        for p in ws.projects {
+            if std.text.eq_ignore_ascii_case(p.key, wkey) {
+                root = if p.path.starts_with("/") { p.path.clone() } else { std.path.join(base_root, p.path) }
+                matched = true
+                break
+            }
+        }
+        if !matched {
+            print_err("Workspace project not found: ${wkey}\n")
+            return 1
+        }
+    }
+    // Strip global --workspace-project / --workspace-file flags from leading position
+    let clean_args: Vec<str> = []
+    let ai: u64 = 0
+    while ai < raw_args.len() {
+        if raw_args[ai] == "--workspace-project" || raw_args[ai] == "--workspace-file" {
+            ai = ai + 2
+            continue
+        }
+        clean_args.push(raw_args[ai].clone())
+        ai = ai + 1
+    }
+    if clean_args.len() == 0 {
+        print_out(welcome_banner())
+        return 0
+    }
+    let cmd = clean_args[0].clone()
+    let rest = if clean_args.len() > 1 { clean_args[1..clean_args.len()].to_vec() } else { [] }
+
+    if has_flag(rest.view_of(), "-h") || has_flag(rest.view_of(), "--help") {
+        print_out(subcommand_help(cmd))
+        return 0
+    }
+
+    if cmd == "init" {
+        let pos = positional_args(rest.view_of(), 0)
+        let proj = if pos.len() > 0 { pos[0].clone() } else { "Project" }
+        let bdir = flag_val(rest.view_of(), "", "--backlog-dir") ?? "backlog"
+        let cfg_loc = flag_val(rest.view_of(), "", "--config-location") ?? "folder"
+        let prefix = flag_val(rest.view_of(), "", "--task-prefix") ?? "task"
+        let port = match flag_val(rest.view_of(), "", "--web-port") {
+            .Some(s) => backlog_blood.yaml_fm.parse_u64_val(s, 6420),
+            .None => 6420u64,
+        }
+        let zpad: Option<u64> = match flag_val(rest.view_of(), "", "--zero-padded-ids") {
+            .Some(s) => {
+                let n = backlog_blood.yaml_fm.parse_u64_val(s, 0)
+                if n > 0 { .Some(n) } else { .None }
+            }
+            .None => .None,
+        }
+        let check_br = match flag_val(rest.view_of(), "", "--check-branches") {
+            .Some(s) => std.text.ascii_lower_str(s.trim()) != "false",
+            .None => true,
+        }
+        let br_days = match flag_val(rest.view_of(), "", "--branch-days") {
+            .Some(s) => backlog_blood.yaml_fm.parse_u64_val(s, 30),
+            .None => 30u64,
+        }
+        let bypass = match flag_val(rest.view_of(), "", "--bypass-git-hooks") {
+            .Some(s) => std.text.ascii_lower_str(s.trim()) == "true",
+            .None => false,
+        }
+        let auto_open = match flag_val(rest.view_of(), "", "--auto-open-browser") {
+            .Some(s) => std.text.ascii_lower_str(s.trim()) != "false",
+            .None => true,
+        }
+        let no_git = has_flag(rest.view_of(), "--no-git")
+        let inc_remote = match flag_val(rest.view_of(), "", "--include-remote") {
+            .Some(s) => std.text.ascii_lower_str(s.trim()) != "false",
+            .None => true,
+        }
+        let _int_mode = flag_val(rest.view_of(), "", "--integration-mode")
+        let _inst_claude = flag_val(rest.view_of(), "", "--install-claude-agent")
+        let ed = flag_val(rest.view_of(), "", "--default-editor")
+        let st = try {
+            backlog_blood.store.init_project_with_options(
+                root, proj, bdir, cfg_loc, prefix, port, zpad,
+                check_br, br_days, bypass, auto_open, no_git, ed,
+            )?
+        } catch {
+            _ => { print_err("Failed to initialize project."); return 1 }
+        }
+        if !inc_remote {
+            st.config.remote_operations = false
+            let _ = try { backlog_blood.store.save_config(st)? } catch { _ => () }
+        }
+        if flag_val(rest.view_of(), "", "--agent-instructions") is .Some(ai_s) {
+            for raw_k in ai_s.split(",") {
+                let k = std.text.ascii_lower_str(raw_k.trim())
+                if k == "none" || k.len() == 0 { continue }
+                let target = if k == "claude" { "CLAUDE.md" }
+                    else if k == "gemini" { "GEMINI.md" }
+                    else if k == "copilot" { ".github/copilot-instructions.md" }
+                    else { "AGENTS.md" }
+                let _ = try { backlog_blood.guidelines.update_agent_file(std.path.join(root, target))? } catch { _ => "error" }
+            }
+        }
+        print_out("Initialized Backlog.md project '${st.config.project_name}' in ${st.backlog_dir}\n")
+        return 0
+    }
+
+    if cmd == "instructions" {
+        if has_flag(rest.view_of(), "--list") {
+            for g in backlog_blood.guidelines.list_guides() {
+                print_out("${g}\n")
+            }
+            return 0
+        }
+        let pos = positional_args(rest.view_of(), 0)
+        let name = if pos.len() > 0 { pos[0].clone() } else { "overview" }
+        match backlog_blood.guidelines.get_guide(name) {
+            .Some(body) => { print_out(body); return 0 }
+            .None => { print_err("Unknown guide: ${name}"); return 1 }
+        }
+    }
+
+    if cmd == "agents" {
+        let files = ["AGENTS.md", "CLAUDE.md"]
+        for f in files {
+            let p = std.path.join(root, f)
+            let status = try { backlog_blood.guidelines.update_agent_file(p)? } catch { _ => "error" }
+            print_out("${f}: ${status}\n")
+        }
+        return 0
+    }
+
+    if cmd == "completion" {
+        let pos = positional_args(rest.view_of(), 0)
+        if pos.len() > 0 && pos[0] == "__complete" {
+            let candidates = ["init", "task", "tasks", "draft", "board", "search", "overview", "doctor", "cleanup", "doc", "decision", "milestone", "milestones", "config", "agents", "instructions", "workspace", "completion", "mcp", "browser"]
+            let prefix = if pos.len() >= 2 { pos[1].clone() } else { "" }
+            for c in candidates {
+                if prefix.len() == 0 || c.starts_with(prefix) {
+                    print_out("${c}\n")
+                }
+            }
+            return 0
+        }
+        if pos.len() > 0 && pos[0] == "install" {
+            let shell = flag_val(rest.view_of(), "", "--shell") ?? (if pos.len() >= 2 { pos[1].clone() } else { "bash" })
+            print_out("# Install hint: add the script below to your ${shell} rc file\n")
+            print_out(backlog_blood.guidelines.completion_script(shell))
+            return 0
+        }
+        let shell = if pos.len() > 0 { pos[0].clone() } else { "bash" }
+        print_out(backlog_blood.guidelines.completion_script(shell))
+        return 0
+    }
+
+    if cmd == "mcp" {
+        let pos = positional_args(rest.view_of(), 0)
+        if pos.len() > 0 && pos[0] == "start" {
+            let mcp_root = flag_val(rest.view_of(), "", "--cwd") ?? root
+            let _dbg = has_flag(rest.view_of(), "-d") || has_flag(rest.view_of(), "--debug")
+            try { backlog_blood.mcp_server.run_stdio(mcp_root)? } catch { _ => return 1 }
+            return 0
+        }
+        print_out("Usage: backlog mcp start\n")
+        return 0
+    }
+
+    let store = try { backlog_blood.store.ProjectStore.open(root)? } catch {
+        e => { print_err("${e.message}\n"); return 1 }
+    }
+
+    if cmd == "config" {
+        let pos = positional_args(rest.view_of(), 0)
+        let sub = if pos.len() > 0 { pos[0].clone() } else { "list" }
+        if sub == "list" {
+            print_out(backlog_blood.analysis.format_config_list(store.config))
+            return 0
+        }
+        if sub == "get" && pos.len() >= 2 {
+            let k = std.text.ascii_lower_str(pos[1])
+            if k == "projectname" || k == "project_name" { print_out("${store.config.project_name}\n"); return 0 }
+            if k == "defaultstatus" || k == "default_status" { print_out("${store.config.default_status}\n"); return 0 }
+            if k == "statuses" { print_out("${cfg_list(store.config.statuses.view_of())}\n"); return 0 }
+            if k == "decisionstatuses" || k == "decision_statuses" { print_out("${cfg_list(store.config.decision_statuses.view_of())}\n"); return 0 }
+            if k == "labels" { print_out("${cfg_list(store.config.labels.view_of())}\n"); return 0 }
+            if k == "priorities" { print_out("${cfg_list(store.config.priorities.view_of())}\n"); return 0 }
+            if k == "types" { print_out("${cfg_list(store.config.types.view_of())}\n"); return 0 }
+            if k == "projects" { print_out("${cfg_list(store.config.projects.view_of())}\n"); return 0 }
+            if k == "definitionofdone" || k == "definition_of_done" { print_out("${cfg_list(store.config.definition_of_done.view_of())}\n"); return 0 }
+            if k == "boardrows" || k == "board_rows" {
+                let s = if store.config.board_rows.len() > 0 { backlog_blood.yaml_fm.serialize_board_rows_json(store.config.board_rows.view_of()) } else { "" }
+                print_out("${s}\n"); return 0
+            }
+            if k == "defaultassignee" || k == "default_assignee" { print_out("${cfg_list(store.config.default_assignee.view_of())}\n"); return 0 }
+            if k == "defaultreporter" || k == "default_reporter" { print_out("${store.config.default_reporter ?? ""}\n"); return 0 }
+            if k == "dateformat" || k == "date_format" { print_out("${store.config.date_format}\n"); return 0 }
+            if k == "maxcolumnwidth" || k == "max_column_width" { print_out("${std.text.show(store.config.max_column_width)}\n"); return 0 }
+            if k == "defaultport" || k == "default_port" { print_out("${std.text.show(store.config.default_port)}\n"); return 0 }
+            if k == "browserhostname" || k == "browser_hostname" { print_out("${store.config.browser_hostname}\n"); return 0 }
+            if k == "taskprefix" || k == "task_prefix" { print_out("${store.config.task_prefix}\n"); return 0 }
+            if k == "backlogdirectory" || k == "backlog_directory" { print_out("${store.config.backlog_directory}\n"); return 0 }
+            if k == "defaulteditor" || k == "default_editor" { print_out("${store.config.default_editor ?? ""}\n"); return 0 }
+            if k == "autoopenbrowser" || k == "auto_open_browser" { print_out("${cfg_bool(store.config.auto_open_browser)}\n"); return 0 }
+            if k == "hideemptycolumns" || k == "hide_empty_columns" {
+                let s = match store.config.hide_empty_columns { .Some(v) => cfg_bool(v), .None => "" }
+                print_out("${s}\n"); return 0
+            }
+            if k == "remoteoperations" || k == "remote_operations" { print_out("${cfg_bool(store.config.remote_operations)}\n"); return 0 }
+            if k == "autocommit" || k == "auto_commit" { print_out("${cfg_bool(store.config.auto_commit)}\n"); return 0 }
+            if k == "filesystemonly" || k == "filesystem_only" { print_out("${cfg_bool(store.config.filesystem_only)}\n"); return 0 }
+            if k == "zeropaddedids" || k == "zero_padded_ids" {
+                let s = match store.config.zero_padded_ids { .Some(z) => std.text.show(z), .None => "0" }
+                print_out("${s}\n"); return 0
+            }
+            if k == "bypassgithooks" || k == "bypass_git_hooks" { print_out("${cfg_bool(store.config.bypass_git_hooks)}\n"); return 0 }
+            if k == "checkactivebranches" || k == "check_active_branches" { print_out("${cfg_bool(store.config.check_active_branches)}\n"); return 0 }
+            if k == "activebranchdays" || k == "active_branch_days" { print_out("${std.text.show(store.config.active_branch_days)}\n"); return 0 }
+            if k == "onstatuschange" || k == "on_status_change" { print_out("${store.config.on_status_change ?? ""}\n"); return 0 }
+            print_err("Unknown config key: ${pos[1]}\n")
+            return 1
+        }
+        if sub == "set" && pos.len() >= 3 {
+            let k = std.text.ascii_lower_str(pos[1])
+            let v = pos[2].clone()
+            if k == "projectname" || k == "project_name" { store.config.project_name = v }
+            else if k == "defaultstatus" || k == "default_status" { store.config.default_status = v }
+            else if k == "statuses" { store.config.statuses = parse_cfg_list(v) }
+            else if k == "decisionstatuses" || k == "decision_statuses" { store.config.decision_statuses = parse_cfg_list(v) }
+            else if k == "labels" { store.config.labels = parse_cfg_list(v) }
+            else if k == "priorities" { store.config.priorities = parse_cfg_list(v) }
+            else if k == "types" { store.config.types = parse_cfg_list(v) }
+            else if k == "projects" { store.config.projects = parse_cfg_list(v) }
+            else if k == "definitionofdone" || k == "definition_of_done" { store.config.definition_of_done = parse_cfg_list(v) }
+            else if k == "boardrows" || k == "board_rows" {
+                match backlog_blood.yaml_fm.parse_board_rows_2d(v) {
+                    .Some(rows) => { store.config.board_rows = rows }
+                    .None => {
+                        print_err("boardRows must be a JSON/YAML array of status rows (e.g. '[[\"To Do\",\"In Progress\"],[\"Done\"]]'), or empty to clear\n")
+                        return 1
+                    }
+                }
+            }
+            else if k == "defaultassignee" || k == "default_assignee" { store.config.default_assignee = parse_cfg_list(v) }
+            else if k == "defaultreporter" || k == "default_reporter" { store.config.default_reporter = if v.len() > 0 { .Some(v) } else { .None } }
+            else if k == "dateformat" || k == "date_format" { store.config.date_format = v }
+            else if k == "maxcolumnwidth" || k == "max_column_width" { store.config.max_column_width = backlog_blood.yaml_fm.parse_u64_val(v, 20) }
+            else if k == "defaultport" || k == "default_port" { store.config.default_port = backlog_blood.yaml_fm.parse_u64_val(v, 6420) }
+            else if k == "browserhostname" || k == "browser_hostname" { store.config.browser_hostname = v }
+            else if k == "defaulteditor" || k == "default_editor" { store.config.default_editor = if v.len() > 0 { .Some(v) } else { .None } }
+            else if k == "autoopenbrowser" || k == "auto_open_browser" { store.config.auto_open_browser = backlog_blood.yaml_fm.parse_bool_val(v, true) }
+            else if k == "hideemptycolumns" || k == "hide_empty_columns" { store.config.hide_empty_columns = .Some(backlog_blood.yaml_fm.parse_bool_val(v, false)) }
+            else if k == "remoteoperations" || k == "remote_operations" { store.config.remote_operations = backlog_blood.yaml_fm.parse_bool_val(v, true) }
+            else if k == "autocommit" || k == "auto_commit" { store.config.auto_commit = backlog_blood.yaml_fm.parse_bool_val(v, false) }
+            else if k == "filesystemonly" || k == "filesystem_only" { store.config.filesystem_only = backlog_blood.yaml_fm.parse_bool_val(v, false) }
+            else if k == "zeropaddedids" || k == "zero_padded_ids" {
+                let z = backlog_blood.yaml_fm.parse_u64_val(v, 0)
+                store.config.zero_padded_ids = if z > 0 { .Some(z) } else { .None }
+            }
+            else if k == "bypassgithooks" || k == "bypass_git_hooks" { store.config.bypass_git_hooks = backlog_blood.yaml_fm.parse_bool_val(v, false) }
+            else if k == "checkactivebranches" || k == "check_active_branches" { store.config.check_active_branches = backlog_blood.yaml_fm.parse_bool_val(v, true) }
+            else if k == "activebranchdays" || k == "active_branch_days" { store.config.active_branch_days = backlog_blood.yaml_fm.parse_u64_val(v, 30) }
+            else if k == "onstatuschange" || k == "on_status_change" { store.config.on_status_change = if v.len() > 0 { .Some(v) } else { .None } }
+            else if k == "backlogdirectory" || k == "backlog_directory" { store.config.backlog_directory = v }
+            else { print_err("Unknown config key: ${pos[1]}\n"); return 1 }
+            try { backlog_blood.store.save_config(store)? } catch { _ => { print_err("Failed to save config\n"); return 1 } }
+            print_out("Updated ${pos[1]}\n")
+            return 0
+        }
+        print_out(backlog_blood.analysis.format_config_list(store.config))
+        return 0
+    }
+
+    if cmd == "task" || cmd == "tasks" {
+        let plain = has_flag(rest.view_of(), "--plain")
+        let as_json = has_flag(rest.view_of(), "--json")
+        let pos = positional_args(rest.view_of(), 0)
+        let sub = if pos.len() > 0 { pos[0].clone() } else { "list" }
+
+        if sub == "list" {
+            let tasks = store.load_active_tasks()
+            if has_flag(rest.view_of(), "--check-branches") {
+                let bres = backlog_blood.git_ops.load_cross_branch_tasks(store, tasks.view_of(), store.config.remote_operations, store.config.active_branch_days)
+                tasks = bres.tasks
+            }
+            let all_for_ready = store.load_all_local_tasks()
+            let only_ready = has_flag(rest.view_of(), "--ready")
+            let only_q = has_flag(rest.view_of(), "--has-questions") || has_flag(rest.view_of(), "--needs-feedback")
+            let only_unassigned = has_flag(rest.view_of(), "--unassigned")
+            let excl_status = flag_val(rest.view_of(), "", "--exclude-status")
+            let _watch = has_flag(rest.view_of(), "--watch")
+            let parent_f = flag_val(rest.view_of(), "", "--parent")
+            let type_f = flag_val(rest.view_of(), "", "--type")
+            let proj_f = flag_val(rest.view_of(), "", "--project")
+            let search_f: Option<str> = match flag_val(rest.view_of(), "", "--search") {
+                .Some(s) => .Some(s),
+                .None => flag_val(rest.view_of(), "", "--filter"),
+            }
+            let lbl_f: Option<str> = match flag_val(rest.view_of(), "-l", "--labels") {
+                .Some(s) => .Some(s),
+                .None => flag_val(rest.view_of(), "", "--label"),
+            }
+            let opts = backlog_blood.search.SearchOptions {
+                status_filter: flag_val(rest.view_of(), "-s", "--status"),
+                priority_filter: flag_val(rest.view_of(), "", "--priority"),
+                label_filter: lbl_f,
+                assignee_filter: flag_val(rest.view_of(), "-a", "--assignee"),
+                milestone_filter: flag_val(rest.view_of(), "-m", "--milestone"),
+            }
+            let filtered: Vec<backlog_blood.types.Task> = []
+            for t in move tasks {
+                if !backlog_blood.search.task_matches_filters(t, opts) { continue }
+                if excl_status is .Some(es) {
+                    if std.text.eq_ignore_ascii_case(t.status, es.trim()) { continue }
+                }
+                if only_unassigned && t.assignee.len() > 0 { continue }
+                if only_ready && !backlog_blood.analysis.is_task_ready(t, all_for_ready.view_of(), store.config) { continue }
+                if only_q && !backlog_blood.analysis.task_needs_feedback(t) && t.questions.len() == 0 { continue }
+                if parent_f is .Some(pf) {
+                    match t.parent_task_id {
+                        .Some(tp) => { if !backlog_blood.store.ids_match(tp, pf, store.config.task_prefix) { continue } }
+                        .None => continue,
+                    }
+                }
+                if type_f is .Some(tf) {
+                    match t.task_type {
+                        .Some(tt) => { if !std.text.eq_ignore_ascii_case(tt, tf) { continue } }
+                        .None => continue,
+                    }
+                }
+                if proj_f is .Some(pjf) {
+                    match t.project {
+                        .Some(tp) => { if !std.text.eq_ignore_ascii_case(tp, pjf) { continue } }
+                        .None => continue,
+                    }
+                }
+                if search_f is .Some(sf) {
+                    let q = std.text.ascii_lower_str(sf.trim())
+                    if q.len() > 0 {
+                        let hay = std.text.ascii_lower_str("${t.id} ${t.title} ${t.description}")
+                        if !hay.contains(q) { continue }
+                    }
+                }
+                filtered.push(t)
+            }
+            if flag_val(rest.view_of(), "", "--sort") is .Some(sm) {
+                backlog_blood.analysis.sort_tasks(mut filtered, sm)
+            }
+            let skip_n = match flag_val(rest.view_of(), "", "--skip") {
+                .Some(s) => backlog_blood.yaml_fm.parse_u64_val(s, 0),
+                .None => 0u64,
+            }
+            if skip_n > 0 {
+                if skip_n >= filtered.len() { filtered.clear() }
+                else { filtered = filtered[skip_n..filtered.len()].to_vec() }
+            }
+            let lim_s: Option<str> = match flag_val(rest.view_of(), "", "--limit") {
+                .Some(s) => .Some(s),
+                .None => flag_val(rest.view_of(), "", "--max-count"),
+            }
+            if lim_s is .Some(ls) {
+                let lim = backlog_blood.yaml_fm.parse_u64_val(ls, 0)
+                if lim > 0 && filtered.len() > lim { filtered.truncate(lim) }
+            }
+            if has_flag(rest.view_of(), "--count") {
+                print_out("${std.text.show(filtered.len())}\n")
+                return 0
+            }
+            if as_json {
+                print_out("${backlog_blood.analysis.cli_task_list_json(filtered.view_of(), all_for_ready.view_of(), store.config)}\n")
+            } else if !plain && is_interactive_tty() {
+                let code = backlog_blood.tui_app.run_interactive_with(root, .Tasks, search_f ?? "", .None)
+                return if code == 0 { 0u8 } else { 1u8 }
+            } else {
+                print_out(backlog_blood.analysis.format_task_list_plain(filtered.view_of(), store.config))
+            }
+            return 0
+        }
+
+        if sub == "create" {
+            if pos.len() < 2 { print_err("Usage: backlog task create <title>\n"); return 1 }
+            let ac_raw = flag_vals(rest.view_of(), "", "--ac")
+            let ac_items: Vec<backlog_blood.types.AcceptanceCriterion> = []
+            for i in 0..ac_raw.len() {
+                ac_items.push(backlog_blood.types.AcceptanceCriterion { index: i + 1, text: ac_raw[i].clone(), checked: false })
+            }
+            let dod_items: Vec<backlog_blood.types.AcceptanceCriterion> = []
+            if !has_flag(rest.view_of(), "--no-dod-defaults") {
+                for i in 0..store.config.definition_of_done.len() {
+                    dod_items.push(backlog_blood.types.AcceptanceCriterion { index: i + 1, text: store.config.definition_of_done[i].clone(), checked: false })
+                }
+            }
+            let is_draft = has_flag(rest.view_of(), "--draft")
+            let ord_opt: Option<i64> = match flag_val(rest.view_of(), "", "--ordinal") {
+                .Some(s) => backlog_blood.yaml_fm.parse_i64_opt(s),
+                .None => .Some(1000),
+            }
+            let desc = flag_val(rest.view_of(), "-d", "--description") ?? flag_val(rest.view_of(), "", "--desc") ?? ""
+            let t = backlog_blood.types.Task {
+                id: if is_draft { store.next_draft_id() } else { store.next_task_id() },
+                title: pos[1].clone(),
+                status: if is_draft { "Draft" } else { flag_val(rest.view_of(), "-s", "--status") ?? store.config.default_status.clone() },
+                priority: flag_val(rest.view_of(), "", "--priority"),
+                task_type: flag_val(rest.view_of(), "", "--type"),
+                project: flag_val(rest.view_of(), "", "--project"),
+                milestone: flag_val(rest.view_of(), "-m", "--milestone"),
+                due_date: flag_val(rest.view_of(), "", "--due-date"),
+                ordinal: ord_opt,
+                assignee: split_csv(flag_vals(rest.view_of(), "-a", "--assignee").view_of()),
+                labels: split_csv(flag_vals(rest.view_of(), "-l", "--labels").view_of()),
+                dependencies: split_csv(flag_vals(rest.view_of(), "", "--dep").view_of()),
+                references: flag_vals(rest.view_of(), "", "--ref"),
+                documentation: flag_vals(rest.view_of(), "", "--doc"),
+                modified_files: flag_vals(rest.view_of(), "", "--modified-file"),
+                parent_task_id: flag_val(rest.view_of(), "-p", "--parent"),
+                description: desc,
+                implementation_plan: flag_val(rest.view_of(), "", "--plan"),
+                implementation_notes: flag_val(rest.view_of(), "", "--notes"),
+                acceptance_criteria: ac_items,
+                definition_of_done: dod_items,
+                created_date: backlog_blood.store.current_timestamp_utc(),
+            }
+            let saved = if is_draft {
+                try { store.save_draft(move t)? } catch { _ => { print_err("Failed to create draft\n"); return 1 } }
+            } else {
+                try { store.save_task(move t)? } catch { _ => { print_err("Failed to create task\n"); return 1 } }
+            }
+            if as_json {
+                let out = std.bytes.Bytes.new()
+                backlog_blood.analysis.task_to_json(mut out, saved)
+                print_out("${try { out.to_str()? } catch { _ => "{}" }}\n")
+            } else {
+                let noun = if is_draft { "draft" } else { "task" }
+                print_out("Created ${noun} ${saved.id}\nFile: ${saved.file_path}\n")
+            }
+            return 0
+        }
+
+        if sub == "view" && pos.len() >= 2 {
+            match store.find_task_fast(pos[1]) {
+                .Some(t) => {
+                    let all = store.load_all_local_tasks()
+                    if as_json {
+                        print_out("${backlog_blood.analysis.cli_task_view_json(t, all.view_of(), store.config)}\n")
+                    } else if !plain && is_interactive_tty() {
+                        let code = backlog_blood.tui_app.run_interactive_with(root, .Tasks, "", .Some(t.id))
+                        return if code == 0 { 0u8 } else { 1u8 }
+                    } else {
+                        print_out(backlog_blood.analysis.format_task_view_plain(t, all.view_of(), store.config))
+                    }
+                    return 0
+                }
+                .None => { print_err("Task not found: ${pos[1]}\n"); return 1 }
+            }
+        }
+
+        if sub == "edit" && pos.len() >= 2 {
+            for ti in 1..pos.len() {
+                let tid = pos[ti].clone()
+                match store.find_task_fast(tid) {
+                    .Some(t) => {
+                        if flag_val(rest.view_of(), "-t", "--title") is .Some(v) { t.title = v }
+                        if flag_val(rest.view_of(), "-s", "--status") is .Some(v) { t.status = v }
+                        if flag_val(rest.view_of(), "", "--priority") is .Some(v) { t.priority = if v.len() > 0 { .Some(v) } else { .None } }
+                        if flag_val(rest.view_of(), "", "--type") is .Some(v) { t.task_type = if v.len() > 0 { .Some(v) } else { .None } }
+                        if flag_val(rest.view_of(), "", "--project") is .Some(v) { t.project = if v.len() > 0 { .Some(v) } else { .None } }
+                        if flag_val(rest.view_of(), "", "--ordinal") is .Some(v) { t.ordinal = backlog_blood.yaml_fm.parse_i64_opt(v) }
+                        if has_flag(rest.view_of(), "--clear-milestone") { t.milestone = .None }
+                        else if flag_val(rest.view_of(), "-m", "--milestone") is .Some(v) { t.milestone = .Some(v) }
+                        if has_flag(rest.view_of(), "--clear-due-date") { t.due_date = .None }
+                        else if flag_val(rest.view_of(), "", "--due-date") is .Some(v) { t.due_date = .Some(v) }
+                        if flag_val(rest.view_of(), "-d", "--description") is .Some(v) { t.description = v }
+                        if flag_val(rest.view_of(), "", "--desc") is .Some(v) { t.description = v }
+                        if flag_val(rest.view_of(), "", "--plan") is .Some(v) { t.implementation_plan = .Some(v) }
+                        for ap in flag_vals(rest.view_of(), "", "--append-plan") {
+                            let cur = t.implementation_plan.clone() ?? ""
+                            t.implementation_plan = .Some(if cur.len() > 0 { "${cur}\n${ap}" } else { ap.clone() })
+                        }
+                        if flag_val(rest.view_of(), "", "--notes") is .Some(v) { t.implementation_notes = .Some(v) }
+                        for an in flag_vals(rest.view_of(), "", "--append-notes") {
+                            let cur = t.implementation_notes.clone() ?? ""
+                            t.implementation_notes = .Some(if cur.len() > 0 { "${cur}\n${an}" } else { an.clone() })
+                        }
+                        if has_flag(rest.view_of(), "--clear-final-summary") { t.final_summary = .None }
+                        else if flag_val(rest.view_of(), "", "--final-summary") is .Some(v) { t.final_summary = .Some(v) }
+                        for afs in flag_vals(rest.view_of(), "", "--append-final-summary") {
+                            let cur = t.final_summary.clone() ?? ""
+                            t.final_summary = .Some(if cur.len() > 0 { "${cur}\n${afs}" } else { afs.clone() })
+                        }
+                        let assignees_arg = flag_vals(rest.view_of(), "-a", "--assignee")
+                        if assignees_arg.len() > 0 {
+                            t.assignee = split_csv(assignees_arg.view_of())
+                        }
+                        if has_flag(rest.view_of(), "--clear-labels") {
+                            t.labels = []
+                        } else {
+                            let repl_lbl = flag_vals(rest.view_of(), "-l", "--label")
+                            if repl_lbl.len() > 0 { t.labels = split_csv(repl_lbl.view_of()) }
+                            for al in split_csv(flag_vals(rest.view_of(), "", "--add-label").view_of()) {
+                                if !t.labels.contains(al) { t.labels.push(al.clone()) }
+                            }
+                            let rm_lbl = split_csv(flag_vals(rest.view_of(), "", "--remove-label").view_of())
+                            if rm_lbl.len() > 0 {
+                                let kept: Vec<str> = []
+                                for l in t.labels {
+                                    if !rm_lbl.contains(l) { kept.push(l.clone()) }
+                                }
+                                t.labels = kept
+                            }
+                        }
+                        if has_flag(rest.view_of(), "--clear-deps") {
+                            t.dependencies = []
+                        } else {
+                            let deps_in = flag_vals(rest.view_of(), "", "--depends-on")
+                            if deps_in.len() > 0 { t.dependencies = split_csv(deps_in.view_of()) }
+                            let dep_in = flag_vals(rest.view_of(), "", "--dep")
+                            if dep_in.len() > 0 {
+                                for d in split_csv(dep_in.view_of()) {
+                                    if !t.dependencies.contains(d) { t.dependencies.push(d.clone()) }
+                                }
+                            }
+                        }
+                        if has_flag(rest.view_of(), "--clear-ac") {
+                            t.acceptance_criteria = []
+                        } else {
+                            for ac_txt in flag_vals(rest.view_of(), "", "--ac") {
+                                t.acceptance_criteria.push(backlog_blood.types.AcceptanceCriterion {
+                                    index: t.acceptance_criteria.len() + 1,
+                                    text: ac_txt.clone(),
+                                    checked: false,
+                                })
+                            }
+                            for c in flag_vals(rest.view_of(), "", "--check-ac") {
+                                let idx = backlog_blood.yaml_fm.parse_u64_val(c, 0)
+                                for i in 0..t.acceptance_criteria.len() {
+                                    if t.acceptance_criteria[i].index == idx || i + 1 == idx { t.acceptance_criteria[i].checked = true }
+                                }
+                            }
+                            for c in flag_vals(rest.view_of(), "", "--uncheck-ac") {
+                                let idx = backlog_blood.yaml_fm.parse_u64_val(c, 0)
+                                for i in 0..t.acceptance_criteria.len() {
+                                    if t.acceptance_criteria[i].index == idx || i + 1 == idx { t.acceptance_criteria[i].checked = false }
+                                }
+                            }
+                            let rm_acs = flag_vals(rest.view_of(), "", "--remove-ac")
+                            if rm_acs.len() > 0 {
+                                let kept_ac: Vec<backlog_blood.types.AcceptanceCriterion> = []
+                                for i in 0..t.acceptance_criteria.len() {
+                                    let drop = false
+                                    for r in rm_acs {
+                                        let ri = backlog_blood.yaml_fm.parse_u64_val(r, 0)
+                                        if t.acceptance_criteria[i].index == ri || i + 1 == ri { drop = true; break }
+                                    }
+                                    if !drop { kept_ac.push(t.acceptance_criteria[i].clone()) }
+                                }
+                                t.acceptance_criteria = kept_ac
+                            }
+                        }
+                        for dod_txt in flag_vals(rest.view_of(), "", "--dod") {
+                            t.definition_of_done.push(backlog_blood.types.AcceptanceCriterion {
+                                index: t.definition_of_done.len() + 1,
+                                text: dod_txt.clone(),
+                                checked: false,
+                            })
+                        }
+                        for c in flag_vals(rest.view_of(), "", "--check-dod") {
+                            let idx = backlog_blood.yaml_fm.parse_u64_val(c, 0)
+                            for i in 0..t.definition_of_done.len() {
+                                if t.definition_of_done[i].index == idx || i + 1 == idx { t.definition_of_done[i].checked = true }
+                            }
+                        }
+                        for c in flag_vals(rest.view_of(), "", "--uncheck-dod") {
+                            let idx = backlog_blood.yaml_fm.parse_u64_val(c, 0)
+                            for i in 0..t.definition_of_done.len() {
+                                if t.definition_of_done[i].index == idx || i + 1 == idx { t.definition_of_done[i].checked = false }
+                            }
+                        }
+                        let c_author = flag_val(rest.view_of(), "", "--comment-author")
+                        for cmt in flag_vals(rest.view_of(), "", "--comment") {
+                            t.comments.push(backlog_blood.types.TaskComment {
+                                index: t.comments.len() + 1,
+                                body: cmt.clone(),
+                                created_date: backlog_blood.store.current_timestamp_utc(),
+                                author: c_author.clone(),
+                            })
+                        }
+                        if has_flag(rest.view_of(), "--clear-refs") {
+                            t.references = []
+                        } else {
+                            let refs_in = flag_vals(rest.view_of(), "", "--ref")
+                            if refs_in.len() > 0 { t.references = refs_in }
+                            for rf in flag_vals(rest.view_of(), "", "--add-ref") {
+                                if !t.references.contains(rf) { t.references.push(rf.clone()) }
+                            }
+                            let rm_rf = flag_vals(rest.view_of(), "", "--remove-ref")
+                            if rm_rf.len() > 0 {
+                                let kept_r: Vec<str> = []
+                                for x in t.references { if !rm_rf.contains(x) { kept_r.push(x.clone()) } }
+                                t.references = kept_r
+                            }
+                        }
+                        if has_flag(rest.view_of(), "--clear-docs") {
+                            t.documentation = []
+                        } else {
+                            let docs_in = flag_vals(rest.view_of(), "", "--doc")
+                            if docs_in.len() > 0 { t.documentation = docs_in }
+                            for dc in flag_vals(rest.view_of(), "", "--add-doc") {
+                                if !t.documentation.contains(dc) { t.documentation.push(dc.clone()) }
+                            }
+                            let rm_dc = flag_vals(rest.view_of(), "", "--remove-doc")
+                            if rm_dc.len() > 0 {
+                                let kept_d: Vec<str> = []
+                                for x in t.documentation { if !rm_dc.contains(x) { kept_d.push(x.clone()) } }
+                                t.documentation = kept_d
+                            }
+                        }
+                        let mf_in = flag_vals(rest.view_of(), "", "--modified-file")
+                        if mf_in.len() > 0 {
+                            for mf in mf_in {
+                                if !t.modified_files.contains(mf) { t.modified_files.push(mf.clone()) }
+                            }
+                        }
+                        t.updated_date = .Some(backlog_blood.store.current_timestamp_utc())
+                        let saved = try { store.save_task_checked(move t, .None)? } catch { e => { print_err("${e.message}\n"); return 1 } }
+                        print_out("Updated task ${saved.id}\n")
+                    }
+                    .None => { print_err("Task not found: ${tid}\n"); return 1 }
+                }
+            }
+            return 0
+        }
+
+        if sub == "ask" && pos.len() >= 3 {
+            let saved = try { store.ask_question(pos[1], pos[2], flag_val(rest.view_of(), "", "--author"))? } catch {
+                e => { print_err("${e.message}\n"); return 1 }
+            }
+            print_out("Added question to ${saved.id}\n")
+            return 0
+        }
+        if sub == "answer" && pos.len() >= 4 {
+            let qnum = backlog_blood.yaml_fm.parse_u64_val(pos[2], 0)
+            let saved = try { store.answer_question(pos[1], qnum, pos[3], flag_val(rest.view_of(), "", "--author"))? } catch {
+                e => { print_err("${e.message}\n"); return 1 }
+            }
+            print_out("Answered Q${std.text.show(qnum)} on ${saved.id}\n")
+            return 0
+        }
+        if sub == "promote-answer" && pos.len() >= 3 {
+            let qnum = backlog_blood.yaml_fm.parse_u64_val(pos[2], 0)
+            let pair = try {
+                store.promote_answer_with_decision(
+                    pos[1], qnum,
+                    flag_val(rest.view_of(), "", "--title"),
+                    flag_val(rest.view_of(), "", "--decision"),
+                )?
+            } catch {
+                e => { print_err("${e.message}\n"); return 1 }
+            }
+            print_out("Promoted Q${std.text.show(qnum)} on ${pair.0.id} to ${pair.1.id}\n")
+            return 0
+        }
+        if sub == "archive" && pos.len() >= 2 {
+            let saved = try { store.archive_task(pos[1])? } catch { e => { print_err("${e.message}\n"); return 1 } }
+            print_out("Archived task ${saved.id}\n")
+            return 0
+        }
+        if sub == "restore" && pos.len() >= 2 {
+            let saved = try { store.restore_task(pos[1])? } catch { e => { print_err("${e.message}\n"); return 1 } }
+            print_out("Restored task ${saved.id}\n")
+            return 0
+        }
+        if sub == "delete" && pos.len() >= 2 {
+            let del = try { store.delete_task(pos[1])? } catch { e => { print_err("${e.message}\n"); return 1 } }
+            print_out("Deleted task ${del}\n")
+            return 0
+        }
+        if sub == "demote" && pos.len() >= 2 {
+            let saved = try { store.demote_task(pos[1])? } catch { e => { print_err("${e.message}\n"); return 1 } }
+            print_out("Demoted ${pos[1]} to ${saved.id}\n")
+            return 0
+        }
+
+        // Shorthand: `backlog task 200 --plain`
+        match store.find_task_fast(sub) {
+            .Some(t) => {
+                if as_json {
+                    let out = std.bytes.Bytes.new()
+                    backlog_blood.analysis.task_to_json(mut out, t)
+                    print_out("${try { out.to_str()? } catch { _ => "{}" }}\n")
+                } else if !plain && is_interactive_tty() {
+                    let code = backlog_blood.tui_app.run_interactive_with(root, .Tasks, "", .Some(t.id))
+                    return if code == 0 { 0u8 } else { 1u8 }
+                } else {
+                    let all = store.load_active_tasks()
+                    print_out(backlog_blood.analysis.format_task_view_plain(t, all.view_of(), store.config))
+                }
+                return 0
+            }
+            .None => { print_err("Task not found: ${sub}\n"); return 1 }
+        }
+    }
+
+    if cmd == "search" {
+        let pos = positional_args(rest.view_of(), 0)
+        let q = if pos.len() > 0 { pos[0].clone() } else { "" }
+        let limit = match flag_val(rest.view_of(), "", "--limit") {
+            .Some(s) => backlog_blood.yaml_fm.parse_u64_val(s, 50),
+            .None => 50u64,
+        }
+        let all_raw = store.load_all_local_tasks()
+        let docs = store.load_docs()
+        let decs = store.load_decisions()
+        let drafts = store.load_drafts()
+        let excl_raw = flag_val(rest.view_of(), "", "--exclude-status")
+        let mf_raw = flag_val(rest.view_of(), "", "--modified-file")
+        let tt_raw = flag_val(rest.view_of(), "", "--task-type")
+        let ent_type_raw = flag_val(rest.view_of(), "", "--type")
+        let inc_tasks = true
+        let inc_docs = true
+        let inc_decs = true
+        if ent_type_raw is .Some(et) {
+            let etl = std.text.ascii_lower_str(et.trim())
+            if etl == "task" || etl == "tasks" { inc_docs = false; inc_decs = false }
+            else if etl == "doc" || etl == "docs" || etl == "document" || etl == "documents" { inc_tasks = false; inc_decs = false }
+            else if etl == "decision" || etl == "decisions" { inc_tasks = false; inc_docs = false }
+        }
+        let excl_list: Vec<str> = match excl_raw {
+            .Some(es) => split_csv([es]),
+            .None => [],
+        }
+        let all: Vec<backlog_blood.types.Task> = []
+        for t in move all_raw {
+            if excl_list.len() > 0 {
+                let skip = false
+                for es in excl_list {
+                    if std.text.eq_ignore_ascii_case(t.status, es) { skip = true; break }
+                }
+                if skip { continue }
+            }
+            if tt_raw is .Some(tt) {
+                match t.task_type {
+                    .Some(x) => if !std.text.eq_ignore_ascii_case(x, tt.trim()) { continue },
+                    .None => continue,
+                }
+            }
+            if mf_raw is .Some(mf) {
+                let mfl = std.text.ascii_lower_str(mf.trim())
+                if mfl.len() > 0 {
+                    let matched_mf = false
+                    for f in t.modified_files {
+                        if std.text.ascii_lower_str(f).contains(mfl) { matched_mf = true; break }
+                    }
+                    if !matched_mf { continue }
+                }
+            }
+            all.push(t)
+        }
+        let hits = backlog_blood.search.run_search(
+            all.view_of(), drafts.view_of(), docs.view_of(), decs.view_of(),
+            backlog_blood.search.SearchOptions {
+                query: q.clone(),
+                status_filter: flag_val(rest.view_of(), "-s", "--status"),
+                priority_filter: flag_val(rest.view_of(), "", "--priority"),
+                label_filter: flag_val(rest.view_of(), "-l", "--labels"),
+                assignee_filter: flag_val(rest.view_of(), "-a", "--assignee"),
+                milestone_filter: flag_val(rest.view_of(), "", "--milestone"),
+                include_tasks: inc_tasks,
+                include_docs: inc_docs,
+                include_decisions: inc_decs,
+                limit: limit,
+            },
+        )
+        if has_flag(rest.view_of(), "--json") {
+            print_out("${backlog_blood.analysis.cli_search_json(hits.view_of(), all.view_of(), docs.view_of(), decs.view_of(), store.config)}\n")
+        } else if !has_flag(rest.view_of(), "--plain") && is_interactive_tty() {
+            let code = backlog_blood.tui_app.run_interactive_with(root, .Tasks, q, .None)
+            return if code == 0 { 0u8 } else { 1u8 }
+        } else {
+            print_out(backlog_blood.analysis.format_search_plain(hits.view_of()))
+        }
+        return 0
+    }
+
+    if cmd == "draft" {
+        let pos = positional_args(rest.view_of(), 0)
+        let sub = if pos.len() > 0 { pos[0].clone() } else { "list" }
+        if sub == "list" {
+            let drafts = store.load_drafts()
+            if has_flag(rest.view_of(), "--json") {
+                print_out("${backlog_blood.analysis.cli_draft_list_json(drafts.view_of(), store.load_all_local_tasks().view_of(), store.config)}\n")
+            } else {
+                print_out("Drafts:\n")
+                for d in drafts { print_out("  ${d.id} - ${d.title}\n") }
+            }
+            return 0
+        }
+        if sub == "create" && pos.len() >= 2 {
+            let d = backlog_blood.types.Task {
+                id: store.next_draft_id(),
+                title: pos[1].clone(),
+                status: "Draft",
+                description: flag_val(rest.view_of(), "-d", "--description") ?? "",
+                created_date: backlog_blood.store.current_timestamp_utc(),
+            }
+            let saved = try { store.save_draft(move d)? } catch { _ => { print_err("Failed to create draft\n"); return 1 } }
+            print_out("Created draft ${saved.id}\n")
+            return 0
+        }
+        if sub == "promote" && pos.len() >= 2 {
+            let saved = try { store.promote_draft(pos[1])? } catch { e => { print_err("${e.message}\n"); return 1 } }
+            print_out("Promoted draft ${pos[1]} to ${saved.id}\n")
+            return 0
+        }
+        if sub == "view" && pos.len() >= 2 {
+            match store.find_draft(pos[1]) {
+                .Some(d) => { print_out(backlog_blood.analysis.format_task_view_plain(d, [], store.config)); return 0 }
+                .None => { print_err("Draft not found: ${pos[1]}\n"); return 1 }
+            }
+        }
+        if sub == "edit" && pos.len() >= 2 {
+            match move store.find_draft(pos[1]) {
+                .Some(d) => {
+                    if flag_val(rest.view_of(), "-d", "--description") is .Some(v) { d.description = v }
+                    if flag_val(rest.view_of(), "", "--title") is .Some(v) { d.title = v }
+                    if has_flag(rest.view_of(), "--clear-refs") { d.references = [] }
+                    else {
+                        let refs_in = flag_vals(rest.view_of(), "", "--ref")
+                        if refs_in.len() > 0 { d.references = refs_in }
+                        for rf in flag_vals(rest.view_of(), "", "--add-ref") { if !d.references.contains(rf) { d.references.push(rf.clone()) } }
+                        let rm_rf = flag_vals(rest.view_of(), "", "--remove-ref")
+                        if rm_rf.len() > 0 {
+                            let kr: Vec<str> = []
+                            for x in d.references { if !rm_rf.contains(x) { kr.push(x.clone()) } }
+                            d.references = kr
+                        }
+                    }
+                    if has_flag(rest.view_of(), "--clear-docs") { d.documentation = [] }
+                    else {
+                        let docs_in = flag_vals(rest.view_of(), "", "--doc")
+                        if docs_in.len() > 0 { d.documentation = docs_in }
+                        for dc in flag_vals(rest.view_of(), "", "--add-doc") { if !d.documentation.contains(dc) { d.documentation.push(dc.clone()) } }
+                        let rm_dc = flag_vals(rest.view_of(), "", "--remove-doc")
+                        if rm_dc.len() > 0 {
+                            let kd: Vec<str> = []
+                            for x in d.documentation { if !rm_dc.contains(x) { kd.push(x.clone()) } }
+                            d.documentation = kd
+                        }
+                    }
+                    for mf in flag_vals(rest.view_of(), "", "--modified-file") {
+                        if !d.modified_files.contains(mf) { d.modified_files.push(mf.clone()) }
+                    }
+                    let saved = try { store.save_draft(move d)? } catch { _ => { print_err("Failed to save draft\n"); return 1 } }
+                    print_out("Updated draft ${saved.id}\n")
+                    return 0
+                }
+                .None => { print_err("Draft not found: ${pos[1]}\n"); return 1 }
+            }
+        }
+        if sub == "archive" && pos.len() >= 2 {
+            let saved = try { store.archive_draft(pos[1])? } catch { e => { print_err("${e.message}\n"); return 1 } }
+            print_out("Archived draft ${saved.id}\n")
+            return 0
+        }
+        if sub == "restore" && pos.len() >= 2 {
+            let saved = try { store.restore_draft(pos[1])? } catch { e => { print_err("${e.message}\n"); return 1 } }
+            print_out("Restored draft ${saved.id}\n")
+            return 0
+        }
+        if sub == "delete" && pos.len() >= 2 {
+            let del = try { store.delete_draft(pos[1])? } catch { e => { print_err("${e.message}\n"); return 1 } }
+            print_out("Deleted draft ${del}\n")
+            return 0
+        }
+        print_err("Unknown draft command: ${sub}\n")
+        return 1
+    }
+
+    if cmd == "milestone" || cmd == "milestones" {
+        let pos = positional_args(rest.view_of(), 0)
+        let sub = if pos.len() > 0 { pos[0].clone() } else { "list" }
+        if sub == "list" {
+            let ms = if has_flag(rest.view_of(), "--show-completed") {
+                store.load_all_milestones()
+            } else {
+                store.load_milestones()
+            }
+            let active = store.load_active_tasks()
+            if has_flag(rest.view_of(), "--json") {
+                let out = std.bytes.Bytes.new()
+                out.push_byte(91)
+                for i in 0..ms.len() {
+                    if i > 0 { out.push_byte(44) }
+                    let m = ms[i]
+                    let total: u64 = 0
+                    let done: u64 = 0
+                    for t in active {
+                        if t.milestone is .Some(tm) {
+                            if std.text.eq_ignore_ascii_case(tm, m.id) || std.text.eq_ignore_ascii_case(tm, m.title) {
+                                total = total + 1
+                                if backlog_blood.analysis.is_done_status(t.status, store.config) { done = done + 1 }
+                            }
+                        }
+                    }
+                    backlog_blood.analysis.milestone_to_json(mut out, m, total, done)
+                }
+                out.push_byte(93)
+                print_out("${try { out.to_str()? } catch { _ => "[]" }}\n")
+            } else {
+                print_out("Active milestones (${std.text.show(ms.len())}):\n")
+                for m in ms {
+                    let total: u64 = 0
+                    let done: u64 = 0
+                    for t in active {
+                        if t.milestone is .Some(tm) {
+                            if std.text.eq_ignore_ascii_case(tm, m.id) || std.text.eq_ignore_ascii_case(tm, m.title) {
+                                total = total + 1
+                                if backlog_blood.analysis.is_done_status(t.status, store.config) { done = done + 1 }
+                            }
+                        }
+                    }
+                    print_out("  ${m.id}: ${m.title} (${std.text.show(done)}/${std.text.show(total)} done)\n")
+                }
+            }
+            return 0
+        }
+        if sub == "add" && pos.len() >= 2 {
+            let m = backlog_blood.types.Milestone {
+                id: store.next_milestone_id(),
+                title: pos[1].clone(),
+                description: flag_val(rest.view_of(), "-d", "--description") ?? "",
+                due_date: flag_val(rest.view_of(), "", "--due-date"),
+            }
+            let saved = try { store.save_milestone(move m)? } catch { _ => { print_err("Failed to save milestone\n"); return 1 } }
+            print_out("Created milestone ${saved.id}: ${saved.title}\n")
+            return 0
+        }
+        if sub == "rename" && pos.len() >= 3 {
+            match move store.find_milestone(pos[1]) {
+                .Some(m) => {
+                    m.title = pos[2].clone()
+                    let saved = try { store.save_milestone(move m)? } catch { _ => { print_err("Failed to rename milestone\n"); return 1 } }
+                    print_out("Renamed ${saved.id} to ${saved.title}\n")
+                    return 0
+                }
+                .None => { print_err("Milestone not found: ${pos[1]}\n"); return 1 }
+            }
+        }
+        if sub == "remove" && pos.len() >= 2 {
+            let handling = flag_val(rest.view_of(), "", "--task-handling") ?? "clear"
+            let reassign = flag_val(rest.view_of(), "", "--reassign-to")
+            let del = try { store.remove_milestone_with_handling(pos[1], handling, reassign)? } catch { e => { print_err("${e.message}\n"); return 1 } }
+            print_out("Removed milestone ${del}\n")
+            return 0
+        }
+        if sub == "archive" && pos.len() >= 2 {
+            let saved = try { store.archive_milestone(pos[1])? } catch { e => { print_err("${e.message}\n"); return 1 } }
+            print_out("Archived milestone ${saved.id}\n")
+            return 0
+        }
+        print_err("Unknown milestone command: ${sub}\n")
+        return 1
+    }
+
+    if cmd == "doc" {
+        let pos = positional_args(rest.view_of(), 0)
+        let sub = if pos.len() > 0 { pos[0].clone() } else { "list" }
+        if sub == "list" {
+            let docs = store.load_docs()
+            for d in docs {
+                print_out("${d.id} - ${d.title}\n")
+            }
+            return 0
+        }
+        if sub == "view" && pos.len() >= 2 {
+            match store.find_doc(pos[1]) {
+                .Some(d) => { print_out("# ${d.title}\n\n${d.raw_content}\n"); return 0 }
+                .None => { print_err("Document not found: ${pos[1]}\n"); return 1 }
+            }
+        }
+        if sub == "create" && pos.len() >= 2 {
+            let d = backlog_blood.types.Document {
+                id: store.next_doc_id(),
+                title: pos[1].clone(),
+                doc_type: flag_val(rest.view_of(), "", "--type") ?? "other",
+                path: flag_val(rest.view_of(), "", "--path"),
+                created_date: backlog_blood.store.current_date_utc(),
+                raw_content: flag_val(rest.view_of(), "-d", "--description") ?? "",
+            }
+            let saved = try { store.save_doc(move d)? } catch { _ => { print_err("Failed to create doc\n"); return 1 } }
+            print_out("Created document ${saved.id}\n")
+            return 0
+        }
+        if (sub == "edit" || sub == "update") && pos.len() >= 2 {
+            match move store.find_doc(pos[1]) {
+                .Some(d) => {
+                    if flag_val(rest.view_of(), "", "--title") is .Some(v) { d.title = v }
+                    if flag_val(rest.view_of(), "-d", "--description") is .Some(v) { d.raw_content = v }
+                    d.updated_date = .Some(backlog_blood.store.current_date_utc())
+                    let saved = try { store.save_doc(move d)? } catch { _ => { print_err("Failed to update doc\n"); return 1 } }
+                    print_out("Updated document ${saved.id}\n")
+                    return 0
+                }
+                .None => { print_err("Document not found: ${pos[1]}\n"); return 1 }
+            }
+        }
+        if sub == "archive" && pos.len() >= 2 {
+            let saved = try { store.archive_doc(pos[1])? } catch { e => { print_err("${e.message}\n"); return 1 } }
+            print_out("Archived document ${saved.id}\n")
+            return 0
+        }
+        if sub == "restore" && pos.len() >= 2 {
+            let saved = try { store.restore_doc(pos[1])? } catch { e => { print_err("${e.message}\n"); return 1 } }
+            print_out("Restored document ${saved.id}\n")
+            return 0
+        }
+        if sub == "search" && pos.len() >= 2 {
+            let docs = store.load_docs()
+            let hits = backlog_blood.search.run_search([], [], docs.view_of(), [], backlog_blood.search.SearchOptions { query: pos[1].clone(), include_tasks: false, include_decisions: false })
+            print_out(backlog_blood.analysis.format_search_plain(hits.view_of()))
+            return 0
+        }
+        if sub == "delete" && pos.len() >= 2 {
+            let del = try { store.delete_doc(pos[1])? } catch { e => { print_err("${e.message}\n"); return 1 } }
+            print_out("Deleted document ${del}\n")
+            return 0
+        }
+        return 0
+    }
+
+    if cmd == "decision" {
+        let pos = positional_args(rest.view_of(), 0)
+        let sub = if pos.len() > 0 { pos[0].clone() } else { "list" }
+        if sub == "list" {
+            let decs = store.load_decisions()
+            if has_flag(rest.view_of(), "--json") {
+                print_out("${backlog_blood.analysis.cli_decision_list_json(decs.view_of())}\n")
+            } else {
+                for d in decs {
+                    print_out("${d.id} - ${d.title} (${d.status})\n")
+                }
+            }
+            return 0
+        }
+        if sub == "view" && pos.len() >= 2 {
+            match store.find_decision(pos[1]) {
+                .Some(d) => { print_out("# ${d.id}: ${d.title}\n\nStatus: ${d.status}\n\n${d.raw_content}\n"); return 0 }
+                .None => { print_err("Decision not found: ${pos[1]}\n"); return 1 }
+            }
+        }
+        if sub == "create" && pos.len() >= 2 {
+            let d = backlog_blood.types.Decision {
+                id: store.next_decision_id(),
+                title: pos[1].clone(),
+                date: backlog_blood.store.current_date_utc(),
+                status: flag_val(rest.view_of(), "-s", "--status") ?? "proposed",
+                context: flag_val(rest.view_of(), "", "--context") ?? flag_val(rest.view_of(), "-d", "--description") ?? "",
+                decision: flag_val(rest.view_of(), "", "--decision") ?? "",
+                consequences: flag_val(rest.view_of(), "", "--consequences") ?? "",
+                alternatives: flag_val(rest.view_of(), "", "--alternatives"),
+            }
+            let saved = try { store.save_decision(move d)? } catch { _ => { print_err("Failed to create decision\n"); return 1 } }
+            print_out("Created decision ${saved.id}\n")
+            return 0
+        }
+        if sub == "edit" && pos.len() >= 2 {
+            match move store.find_decision(pos[1]) {
+                .Some(d) => {
+                    if flag_val(rest.view_of(), "-s", "--status") is .Some(v) { d.status = v }
+                    if flag_val(rest.view_of(), "", "--title") is .Some(v) { d.title = v }
+                    if flag_val(rest.view_of(), "", "--context") is .Some(v) { d.context = v }
+                    if flag_val(rest.view_of(), "", "--decision") is .Some(v) { d.decision = v }
+                    if flag_val(rest.view_of(), "", "--consequences") is .Some(v) { d.consequences = v }
+                    if flag_val(rest.view_of(), "", "--alternatives") is .Some(v) { d.alternatives = .Some(v) }
+                    if flag_val(rest.view_of(), "", "--superseded-by") is .Some(v) { d.superseded_by = .Some(v) }
+                    if flag_val(rest.view_of(), "-d", "--description") is .Some(v) { d.decision = v }
+                    d.updated_date = .Some(backlog_blood.store.current_date_utc())
+                    let saved = try { store.save_decision(move d)? } catch { _ => { print_err("Failed to edit decision\n"); return 1 } }
+                    print_out("Updated decision ${saved.id}\n")
+                    return 0
+                }
+                .None => { print_err("Decision not found: ${pos[1]}\n"); return 1 }
+            }
+        }
+        if sub == "archive" && pos.len() >= 2 {
+            let saved = try { store.archive_decision(pos[1])? } catch { e => { print_err("${e.message}\n"); return 1 } }
+            print_out("Archived decision ${saved.id}\n")
+            return 0
+        }
+        if sub == "restore" && pos.len() >= 2 {
+            let saved = try { store.restore_decision(pos[1])? } catch { e => { print_err("${e.message}\n"); return 1 } }
+            print_out("Restored decision ${saved.id}\n")
+            return 0
+        }
+        if sub == "delete" && pos.len() >= 2 {
+            let del = try { store.delete_decision(pos[1])? } catch { e => { print_err("${e.message}\n"); return 1 } }
+            print_out("Deleted decision ${del}\n")
+            return 0
+        }
+        return 0
+    }
+
+    if cmd == "board" {
+        let pos = positional_args(rest.view_of(), 0)
+        let sub = if pos.len() > 0 { pos[0].clone() } else { "view" }
+        if sub == "export" {
+            let tasks = store.load_active_tasks()
+            let ts = backlog_blood.store.current_timestamp_utc()
+            let md = if has_flag(rest.view_of(), "--milestones") || has_flag(rest.view_of(), "-m") {
+                backlog_blood.analysis.generate_milestone_board_markdown(tasks.view_of(), store.load_milestones().view_of(), store.config, ts)
+            } else {
+                backlog_blood.analysis.generate_kanban_markdown(tasks.view_of(), store.config, ts)
+            }
+            if has_flag(rest.view_of(), "--readme") {
+                let rpath = std.path.join(store.root_dir, "README.md")
+                try { backlog_blood.analysis.update_readme_board(rpath, md)? } catch { _ => { print_err("Failed to update README.md\n"); return 1 } }
+                print_out("Updated Kanban board in ${rpath}\n")
+                return 0
+            }
+            let target = if pos.len() >= 2 { pos[1].clone() } else { std.path.join(store.root_dir, "Board.md") }
+            try { backlog_blood.store.atomic_write_text(target, md)? } catch { _ => { print_err("Failed to write board export\n"); return 1 } }
+            print_out("Exported Kanban board to ${target}\n")
+            return 0
+        }
+        let code = backlog_blood.tui_app.run_interactive(root, .Board)
+        return if code == 0 { 0u8 } else { 1u8 }
+    }
+
+    if cmd == "overview" {
+        let active = store.load_active_tasks()
+        let archived = store.load_archived_tasks()
+        let drafts = store.load_drafts()
+        let docs = store.load_docs()
+        let decs = store.load_decisions()
+        let ms = store.load_milestones()
+        let st = backlog_blood.analysis.compute_statistics(
+            active.view_of(), archived.view_of(), drafts.view_of(),
+            docs.view_of(), decs.view_of(), ms.view_of(),
+            store.config, backlog_blood.store.current_date_utc(),
+        )
+        if has_flag(rest.view_of(), "--json") {
+            print_out("${backlog_blood.analysis.stats_to_json(st)}\n")
+        } else if !has_flag(rest.view_of(), "--plain") && is_interactive_tty() {
+            let code = backlog_blood.tui_app.run_interactive(root, .Overview)
+            return if code == 0 { 0u8 } else { 1u8 }
+        } else {
+            print_out(backlog_blood.analysis.format_overview_plain(st, store.config))
+        }
+        return 0
+    }
+
+    if cmd == "doctor" {
+        let report = if has_flag(rest.view_of(), "--fix") {
+            backlog_blood.analysis.repair_doctor(store)
+        } else {
+            let active = store.load_active_tasks()
+            let docs = store.load_docs()
+            let decs = store.load_decisions()
+            backlog_blood.analysis.run_doctor(active.view_of(), docs.view_of(), decs.view_of(), store.config.task_prefix)
+        }
+        if has_flag(rest.view_of(), "--json") {
+            print_out("${backlog_blood.analysis.doctor_to_json(report)}\n")
+        } else {
+            print_out(backlog_blood.analysis.format_doctor_text(report))
+            if report.fixed_count > 0 {
+                print_out("Fixed: ${std.text.show(report.fixed_count)} issue(s)\n")
+            }
+        }
+        return 0
+    }
+
+    if cmd == "cleanup" {
+        let dry = has_flag(rest.view_of(), "--dry-run")
+        let active = store.load_active_tasks()
+        let count: u64 = 0
+        for t in active {
+            if backlog_blood.analysis.is_done_status(t.status, store.config) {
+                if !dry {
+                    let _ = try { store.archive_task(t.id)? } catch { _ => continue }
+                }
+                count = count + 1
+            }
+        }
+        let verb = if dry { "Would archive" } else { "Archived" }
+        print_out("${verb} ${std.text.show(count)} completed task(s).\n")
+        return 0
+    }
+
+    if cmd == "browser" {
+        let pos = positional_args(rest.view_of(), 0)
+        if pos.len() >= 2 && pos[0] == "export" {
+            try { backlog_blood.web_server.export_static_site(store, pos[1])? } catch {
+                _ => { print_err("Failed to export static site\n"); return 1 }
+            }
+            print_out("Exported static browser site to ${pos[1]}\n")
+            return 0
+        }
+        let port_num = match flag_val(rest.view_of(), "-p", "--port") {
+            .Some(s) => backlog_blood.yaml_fm.parse_u64_val(s, store.config.default_port),
+            .None => store.config.default_port,
+        }
+        let host = flag_val(rest.view_of(), "", "--host") ?? store.config.browser_hostname.clone()
+        let auto_open = store.config.auto_open_browser && !has_flag(rest.view_of(), "--no-open")
+        try { backlog_blood.web_server.serve(root, host, port_num.to_u16(), auto_open)? } catch {
+            _ => { print_err("Failed to start browser server on ${host}:${std.text.show(port_num)}\n"); return 1 }
+        }
+        return 0
+    }
+
+    if cmd == "workspace" {
+        let mpath = flag_val(rest.view_of(), "", "--file") ?? ws_file
+        let ws = try { backlog_blood.store.load_workspace(mpath)? } catch {
+            e => { print_err("${e.message}\n"); return 1 }
+        }
+        let pos = positional_args(rest.view_of(), 0)
+        let sub = if pos.len() > 0 { pos[0].clone() } else { "list" }
+        if sub == "decision" && pos.len() >= 4 && pos[1] == "promote" {
+            let pkey = pos[2].clone()
+            let did = pos[3].clone()
+            let pdir = ""
+            for p in ws.projects {
+                if std.text.eq_ignore_ascii_case(p.key, pkey) {
+                    pdir = if p.path.starts_with("/") { p.path.clone() } else { std.path.join(base_root, p.path) }
+                    break
+                }
+            }
+            if pdir.len() == 0 { print_err("Workspace project not found: ${pkey}\n"); return 1 }
+            let pst = try { backlog_blood.store.ProjectStore.open(pdir)? } catch { e => { print_err("${e.message}\n"); return 1 } }
+            let promoted = try { pst.promote_decision_to_workspace(base_root, did, pkey)? } catch { e => { print_err("${e.message}\n"); return 1 } }
+            print_out("Promoted decision ${promoted.id} from ${pkey} to workspace\n")
+            return 0
+        }
+        if sub == "doc" {
+            let wstore = try { backlog_blood.store.ProjectStore.open(base_root)? } catch {
+                _ => {
+                    let init_s = try { backlog_blood.store.init_project(base_root, ws.name, "backlog", "task", 6420, .None, false, 30, false, false, .None)? } catch {
+                        _ => { print_err("Failed to initialize workspace backlog\n"); return 1 }
+                    }
+                    init_s
+                }
+            }
+            let dsub = if pos.len() >= 2 { pos[1].clone() } else { "list" }
+            if dsub == "list" {
+                for d in wstore.load_docs() { print_out("${d.id} - ${d.title}\n") }
+                return 0
+            }
+            if dsub == "view" && pos.len() >= 3 {
+                match wstore.find_doc(pos[2]) {
+                    .Some(d) => { print_out("# ${d.title}\n\n${d.raw_content}\n"); return 0 }
+                    .None => { print_err("Document not found: ${pos[2]}\n"); return 1 }
+                }
+            }
+            if dsub == "create" && pos.len() >= 3 {
+                let d = backlog_blood.types.Document {
+                    id: wstore.next_doc_id(),
+                    title: pos[2].clone(),
+                    doc_type: flag_val(rest.view_of(), "", "--type") ?? "other",
+                    path: flag_val(rest.view_of(), "", "--path"),
+                    created_date: backlog_blood.store.current_date_utc(),
+                    raw_content: flag_val(rest.view_of(), "-d", "--description") ?? "",
+                }
+                let saved = try { wstore.save_doc(move d)? } catch { _ => { print_err("Failed to create workspace doc\n"); return 1 } }
+                print_out("Created workspace document ${saved.id}\n")
+                return 0
+            }
+            if (dsub == "update" || dsub == "edit") && pos.len() >= 3 {
+                match move wstore.find_doc(pos[2]) {
+                    .Some(d) => {
+                        if flag_val(rest.view_of(), "", "--title") is .Some(v) { d.title = v }
+                        if flag_val(rest.view_of(), "-d", "--description") is .Some(v) { d.raw_content = v }
+                        d.updated_date = .Some(backlog_blood.store.current_date_utc())
+                        let saved = try { wstore.save_doc(move d)? } catch { _ => { print_err("Failed to update workspace doc\n"); return 1 } }
+                        print_out("Updated workspace document ${saved.id}\n")
+                        return 0
+                    }
+                    .None => { print_err("Document not found: ${pos[2]}\n"); return 1 }
+                }
+            }
+            if dsub == "archive" && pos.len() >= 3 {
+                let saved = try { wstore.archive_doc(pos[2])? } catch { e => { print_err("${e.message}\n"); return 1 } }
+                print_out("Archived workspace document ${saved.id}\n")
+                return 0
+            }
+            if dsub == "restore" && pos.len() >= 3 {
+                let saved = try { wstore.restore_doc(pos[2])? } catch { e => { print_err("${e.message}\n"); return 1 } }
+                print_out("Restored workspace document ${saved.id}\n")
+                return 0
+            }
+            if dsub == "delete" && pos.len() >= 3 {
+                let del = try { wstore.delete_doc(pos[2])? } catch { e => { print_err("${e.message}\n"); return 1 } }
+                print_out("Deleted workspace document ${del}\n")
+                return 0
+            }
+            if dsub == "search" && pos.len() >= 3 {
+                let docs = wstore.load_docs()
+                let hits = backlog_blood.search.run_search([], [], docs.view_of(), [], backlog_blood.search.SearchOptions { query: pos[2].clone(), include_tasks: false, include_decisions: false })
+                print_out(backlog_blood.analysis.format_search_plain(hits.view_of()))
+                return 0
+            }
+            return 0
+        }
+        if sub == "decision" {
+            let wstore = try { backlog_blood.store.ProjectStore.open(base_root)? } catch {
+                _ => {
+                    let init_s = try { backlog_blood.store.init_project(base_root, ws.name, "backlog", "task", 6420, .None, false, 30, false, false, .None)? } catch {
+                        _ => { print_err("Failed to initialize workspace backlog\n"); return 1 }
+                    }
+                    init_s
+                }
+            }
+            let dsub = if pos.len() >= 2 { pos[1].clone() } else { "list" }
+            if dsub == "list" {
+                let decs = wstore.load_decisions()
+                if has_flag(rest.view_of(), "--json") {
+                    print_out("${backlog_blood.analysis.cli_decision_list_json(decs.view_of())}\n")
+                } else {
+                    for d in decs { print_out("${d.id} - ${d.title} (${d.status})\n") }
+                }
+                return 0
+            }
+            if dsub == "view" && pos.len() >= 3 {
+                match wstore.find_decision(pos[2]) {
+                    .Some(d) => { print_out("# ${d.id}: ${d.title}\n\nStatus: ${d.status}\n\n${d.raw_content}\n"); return 0 }
+                    .None => { print_err("Decision not found: ${pos[2]}\n"); return 1 }
+                }
+            }
+            if dsub == "create" && pos.len() >= 3 {
+                let d = backlog_blood.types.Decision {
+                    id: wstore.next_decision_id(),
+                    title: pos[2].clone(),
+                    date: backlog_blood.store.current_date_utc(),
+                    status: flag_val(rest.view_of(), "-s", "--status") ?? "proposed",
+                    context: flag_val(rest.view_of(), "", "--context") ?? flag_val(rest.view_of(), "-d", "--description") ?? "",
+                    decision: flag_val(rest.view_of(), "", "--decision") ?? "",
+                    consequences: flag_val(rest.view_of(), "", "--consequences") ?? "",
+                    alternatives: flag_val(rest.view_of(), "", "--alternatives"),
+                }
+                let saved = try { wstore.save_decision(move d)? } catch { _ => { print_err("Failed to create workspace decision\n"); return 1 } }
+                print_out("Created workspace decision ${saved.id}\n")
+                return 0
+            }
+            if (dsub == "edit" || dsub == "update") && pos.len() >= 3 {
+                match move wstore.find_decision(pos[2]) {
+                    .Some(d) => {
+                        if flag_val(rest.view_of(), "-s", "--status") is .Some(v) { d.status = v }
+                        if flag_val(rest.view_of(), "", "--title") is .Some(v) { d.title = v }
+                        if flag_val(rest.view_of(), "", "--context") is .Some(v) { d.context = v }
+                        if flag_val(rest.view_of(), "", "--decision") is .Some(v) { d.decision = v }
+                        if flag_val(rest.view_of(), "", "--consequences") is .Some(v) { d.consequences = v }
+                        if flag_val(rest.view_of(), "", "--alternatives") is .Some(v) { d.alternatives = .Some(v) }
+                        if flag_val(rest.view_of(), "", "--superseded-by") is .Some(v) { d.superseded_by = .Some(v) }
+                        d.updated_date = .Some(backlog_blood.store.current_date_utc())
+                        let saved = try { wstore.save_decision(move d)? } catch { _ => { print_err("Failed to edit workspace decision\n"); return 1 } }
+                        print_out("Updated workspace decision ${saved.id}\n")
+                        return 0
+                    }
+                    .None => { print_err("Decision not found: ${pos[2]}\n"); return 1 }
+                }
+            }
+            if dsub == "archive" && pos.len() >= 3 {
+                let saved = try { wstore.archive_decision(pos[2])? } catch { e => { print_err("${e.message}\n"); return 1 } }
+                print_out("Archived workspace decision ${saved.id}\n")
+                return 0
+            }
+            if dsub == "restore" && pos.len() >= 3 {
+                let saved = try { wstore.restore_decision(pos[2])? } catch { e => { print_err("${e.message}\n"); return 1 } }
+                print_out("Restored workspace decision ${saved.id}\n")
+                return 0
+            }
+            if dsub == "delete" && pos.len() >= 3 {
+                let del = try { wstore.delete_decision(pos[2])? } catch { e => { print_err("${e.message}\n"); return 1 } }
+                print_out("Deleted workspace decision ${del}\n")
+                return 0
+            }
+            return 0
+        }
+        if sub == "browse" {
+            let code = backlog_blood.tui_app.run_interactive(root, .Board)
+            return if code == 0 { 0u8 } else { 1u8 }
+        }
+        if has_flag(rest.view_of(), "--json") {
+            print_out("${backlog_blood.analysis.cli_workspace_list_json(ws, base_root)}\n")
+            return 0
+        }
+        print_out("Workspace: ${ws.name} (${std.text.show(ws.projects.len())} projects)\n")
+        for p in ws.projects {
+            let pdir = if p.path.starts_with("/") { p.path.clone() } else { std.path.join(base_root, p.path) }
+            let count_s = try {
+                let pst = backlog_blood.store.ProjectStore.open(pdir)?
+                let act = pst.load_active_tasks()
+                " (${std.text.show(act.len())} active tasks)"
+            } catch { _ => "" }
+            print_out("  ${p.key}: ${p.path}${count_s}\n")
+        }
+        return 0
+    }
+
+    print_err("Unknown command: ${cmd}\nRun `backlog --help` for usage.\n")
+    1
+}

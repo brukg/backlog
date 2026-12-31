@@ -1,0 +1,158 @@
+namespace backlog_blood.tui_app
+
+test "TUI matches original Backlog.md v1.57.4 UX (no invented tabs, 2-way Tab, move mode, overlays, Overview, board_rows)" {
+    provide { std.sys.Host } {
+        let app = tui.TestApp.new<Msg>(100u16, 30u16)
+        let state = AppState {
+            project_name: "TuiDemo",
+            statuses: ["To Do", "In Progress", "Done"],
+            tasks: [
+                backlog_blood.types.Task {
+                    id: "TASK-1",
+                    title: "Alpha task",
+                    status: "To Do",
+                    priority: .Some("high"),
+                    description: "Detailed body",
+                    acceptance_criteria: [
+                        backlog_blood.types.AcceptanceCriterion { index: 1, text: "First check", checked: false },
+                    ],
+                },
+                backlog_blood.types.Task { id: "TASK-2", title: "Beta task", status: "In Progress" },
+            ],
+            milestones: [
+                backlog_blood.types.Milestone { id: "m-1", title: "Release v1" },
+            ],
+            stats: backlog_blood.types.ProjectStats { total_tasks: 2, active_tasks: 2, completed_tasks: 0 },
+        }
+
+        // Board initial render: Filters box, NO invented tab strip, NO (empty) text
+        let _ = app.draw { mut v => draw_app(mut state, mut v) }
+        assert app.contains("Filters")
+        assert app.contains("Type: All")
+        assert app.contains("TASK-1")
+        assert !app.contains("[1:Board]")
+        assert !app.contains("[3:Milestones]")
+        assert !app.contains("(empty)")
+
+        // Enter opens read-only TaskPopup overlay (NO invented action buttons), Down scrolls, Esc closes
+        let _ = handle_key_pure(mut state, terminal.KEY_ENTER)
+        assert state.overlay is .TaskPopup
+        let _ = app.draw { mut v => draw_app(mut state, mut v) }
+        assert app.contains("Detailed body")
+        assert app.contains("First check")
+        assert !app.contains("[Move Status]")
+        let _ = handle_key_pure(mut state, terminal.KEY_DOWN)
+        assert state.detail_scroll == 1
+        let _ = handle_key_pure(mut state, terminal.KEY_ESCAPE)
+        assert state.overlay is .None
+        assert state.detail_scroll == 0
+
+        // Search typing + KEY_BACKSPACE + Enter keeps query + Esc clears filter
+        let _ = handle_key_pure(mut state, 47) // '/'
+        let _ = handle_key_pure(mut state, 66) // 'B'
+        let _ = handle_key_pure(mut state, 120) // 'x'
+        let _ = handle_key_pure(mut state, terminal.KEY_BACKSPACE)
+        let _ = handle_key_pure(mut state, 101) // 'e'
+        let _ = handle_key_pure(mut state, 116) // 't'
+        let _ = handle_key_pure(mut state, 97) // 'a'
+        let _ = handle_key_pure(mut state, terminal.KEY_ENTER)
+        assert state.search_query == "Beta"
+        // While search filter is active, move mode must refuse
+        let _ = handle_key_pure(mut state, 109) // 'm'
+        assert !state.move_active
+        assert state.transient_notice == "Clear filters before moving tasks."
+        let _ = handle_key_pure(mut state, terminal.KEY_ESCAPE)
+        assert state.search_query == ""
+
+        // Interactive Move Mode ('m' -> Right -> Enter commits status)
+        let _ = handle_key_pure(mut state, 109) // 'm'
+        assert state.move_active
+        let _ = app.draw { mut v => draw_app(mut state, mut v) }
+        assert app.contains("►")
+        let _ = handle_key_pure(mut state, terminal.KEY_RIGHT)
+        assert state.move_target_status == "In Progress"
+        let _ = handle_key_pure(mut state, terminal.KEY_ENTER)
+        assert !state.move_active && state.tasks[0].status == "In Progress"
+
+        // Filter popup ('p' opens Priority Filter overlay, Down moves to High, Enter selects)
+        let _ = handle_key_pure(mut state, 112) // 'p'
+        assert state.overlay is .FilterPopup
+        let _ = app.draw { mut v => draw_app(mut state, mut v) }
+        assert app.contains("Priority Filter")
+        let _ = handle_key_pure(mut state, terminal.KEY_DOWN)
+        let _ = handle_key_pure(mut state, terminal.KEY_ENTER)
+        assert state.overlay is .None && state.filter_priority == "High"
+        let _ = handle_key_pure(mut state, terminal.KEY_ESCAPE)
+        assert state.filter_priority == ""
+
+        // Help popup ('?') and Archive confirm popup ('a')
+        let _ = handle_key_pure(mut state, 63) // '?'
+        assert state.overlay is .HelpPopup
+        let _ = app.draw { mut v => draw_app(mut state, mut v) }
+        assert app.contains("Keyboard Shortcuts")
+        let _ = handle_key_pure(mut state, terminal.KEY_ESCAPE)
+        assert state.overlay is .None
+
+        let _ = handle_key_pure(mut state, 97) // 'a'
+        assert state.overlay is .ConfirmArchive
+        let _ = handle_key_pure(mut state, terminal.KEY_ESCAPE)
+        assert state.overlay is .None
+
+        // Shift+H toggles hide_empty_columns
+        let _ = handle_key_pure(mut state, 72) // 'H'
+        assert state.hide_empty_columns
+        let _ = handle_key_pure(mut state, 72) // 'H'
+        assert !state.hide_empty_columns
+
+        // 2-way Tab toggle: Board <-> Split-pane Tasks+Details (NO Milestones or Overview in Tab cycle!)
+        let _ = handle_key_pure(mut state, terminal.KEY_TAB)
+        assert state.tab is .Tasks
+        let _ = app.draw { mut v => draw_app(mut state, mut v) }
+        assert app.contains("Tasks (")
+        assert app.contains("Details")
+        let _ = handle_key_pure(mut state, terminal.KEY_RIGHT)
+        assert state.focus is .Detail
+        let _ = handle_key_pure(mut state, terminal.KEY_LEFT)
+        assert state.focus is .List
+        let _ = handle_key_pure(mut state, terminal.KEY_TAB)
+        assert state.tab is .Board
+
+        // Standalone Overview 4-quadrant layout
+        state.tab = .Overview
+        let _ = app.draw { mut v => draw_app(mut state, mut v) }
+        assert app.contains("Status Overview")
+        assert app.contains("Priority Breakdown")
+        assert app.contains("Recent Activity")
+        assert app.contains("Project Health")
+        assert app.contains("Press q or Esc to exit")
+        state.tab = .Board
+        state.focus = .Board
+
+        // Mouse click messages (SelectBoardItem selects, second click opens TaskPopup)
+        state.tasks[0].status = "To Do"
+        state.selected_col = 0
+        state.selected_row = 0
+        let _ = handle_msg(mut state, .SelectBoardItem(1, 0))
+        assert state.selected_col == 1 && state.overlay is .None
+        let _ = handle_msg(mut state, .SelectBoardItem(1, 0))
+        assert state.overlay is .TaskPopup
+        let _ = handle_msg(mut state, .CloseOverlay)
+        assert state.overlay is .None
+
+        // Mouse wheel scroll in Board
+        let _ = handle_event(mut state, .Mouse { kind: terminal.MOUSE_SCROLL_DOWN, button: 0, col: 5, row: 5, mods: 0 }, [])
+        assert state.selected_row <= 1
+
+        // 2D board_rows layout + Up/Down row jumping
+        state.board_rows = [["To Do", "In Progress"], ["Done"]]
+        state.selected_col = 0
+        state.selected_row = 0
+        let _ = app.draw { mut v => draw_app(mut state, mut v) }
+        assert app.contains("To Do")
+        assert app.contains("Done")
+        let _ = handle_key_pure(mut state, terminal.KEY_DOWN)
+        assert state.selected_col == 2 // jumped from row 0 ("To Do") to row 1 ("Done")
+        let _ = handle_key_pure(mut state, terminal.KEY_UP)
+        assert state.selected_col == 0 // jumped back up to row 0 ("To Do")
+    }
+}

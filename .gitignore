@@ -1,0 +1,15 @@
+.blood/
+/backlog
+/backlog-blood
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+dist/

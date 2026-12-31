@@ -1,0 +1,152 @@
+namespace backlog_blood.store
+
+test "init, CRUD, archive, restore, demote, promote, search, doctor, board" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("backlog_blood_test_")?
+        defer { try { tmp.close()? } catch { _ => () } }
+
+        let st = init_project(tmp.path().clone(), "Demo", "backlog", "task", 6420, .None, false, 30, false, false, .None)?
+        assert st.config.project_name == "Demo"
+
+        let t1 = backlog_blood.types.Task {
+            id: st.next_task_id(),
+            title: "Build markdown engine",
+            status: "To Do",
+            priority: .Some("high"),
+            labels: ["core", "blood"],
+            description: "Implement parser and serializer.",
+            acceptance_criteria: [
+                backlog_blood.types.AcceptanceCriterion { index: 1, text: "Parses tasks", checked: true },
+                backlog_blood.types.AcceptanceCriterion { index: 2, text: "Serializes tasks", checked: false },
+            ],
+            created_date: "2026-12-30",
+        }
+        let saved1 = st.save_task(move t1)?
+        assert saved1.id == "TASK-1"
+
+        let t2 = backlog_blood.types.Task {
+            id: st.next_task_id(),
+            title: "Add search",
+            status: "In Progress",
+            priority: .Some("medium"),
+            dependencies: ["TASK-1"],
+            created_date: "2026-12-30",
+        }
+        let saved2 = st.save_task(move t2)?
+        assert saved2.id == "TASK-2"
+
+        let active = st.load_active_tasks()
+        assert active.len() == 2
+
+        let results = backlog_blood.search.run_search(
+            active.view_of(),
+            [],
+            [],
+            [],
+            backlog_blood.search.SearchOptions { query: "markdown" },
+        )
+        assert results.len() == 1
+        assert results[0].id == "TASK-1"
+
+        let doc_report = backlog_blood.analysis.run_doctor(active.view_of(), [], [], "task")
+        assert doc_report.issues.len() == 0
+
+        let board = backlog_blood.analysis.generate_kanban_markdown(active.view_of(), st.config, "2026-12-30 12:00 UTC")
+        assert board.contains("TASK-1")
+        assert board.contains("TASK-2")
+
+        let arch = st.archive_task("TASK-1")?
+        assert arch.source is .Archived
+        assert st.load_active_tasks().len() == 1
+
+        let rest = st.restore_task("TASK-1")?
+        assert rest.source is .Local
+        assert st.load_active_tasks().len() == 2
+
+        let draft = st.demote_task("2")?
+        assert draft.id.starts_with("DRAFT-")
+        assert st.load_active_tasks().len() == 1
+
+        let promoted = st.promote_draft(draft.id)?
+        assert promoted.id == "TASK-2"
+        assert st.load_active_tasks().len() == 2
+    }
+}
+
+test "Q&A promote, expectedRevision guard, YAML comments, 3-node cycle doctor --fix, transitive graph" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("backlog_gaps_test_")?
+        defer { try { tmp.close()? } catch { _ => () } }
+        let root = tmp.path().clone()
+        let st = init_project(root, "GapDemo", "backlog", "task", 6420, .None, false, 30, false, false, .None)?
+
+        // 1. YAML config comment & custom-key preservation
+        let custom_cfg = "# top comment\nproject_name: \"GapDemo\"\ncustom_team_key: \"keep-me\"\nstatuses: [\"To Do\", \"In Progress\", \"Done\"]\n"
+        atomic_write_text(st.config_path, custom_cfg)?
+        let st2 = ProjectStore.open(root)?
+        st2.config.default_status = "In Progress"
+        save_config(st2)?
+        let saved_cfg = std.sys.Fs.read_text(st.config_path)?
+        assert saved_cfg.contains("# top comment")
+        assert saved_cfg.contains("custom_team_key: \"keep-me\"")
+        assert saved_cfg.contains("default_status: \"In Progress\"")
+
+        // 2. Q&A ask / answer / promote-answer round-trip
+        let t1 = backlog_blood.types.Task {
+            id: "TASK-1",
+            title: "Choose DB",
+            status: "To Do",
+            dependencies: ["TASK-2"],
+            created_date: "2026-12-30",
+        }
+        let s1 = st2.save_task(move t1)?
+        let asked = st2.ask_question("TASK-1", "SQLite or Postgres?", .Some("@alice"))?
+        assert asked.questions.len() == 1
+        let answered = st2.answer_question("TASK-1", 1, "SQLite for local CLI.", .Some("@bob"))?
+        assert answered.questions[0].answer.is_some()
+        let promo = st2.promote_answer("TASK-1", 1, .Some("Use SQLite"))?
+        assert promo.1.id == "decision-1"
+        assert promo.0.questions[0].decision_id == .Some("decision-1")
+
+        // 3. Optimistic expectedRevision mismatch rejection
+        let bad_rev_rejected = try {
+            let stale = st2.find_task_fast("TASK-1")
+            match move stale {
+                .Some(tt) => { let _ = st2.save_task_checked(move tt, .Some("deadbeef"))?; false }
+                .None => false,
+            }
+        } catch { _ => true }
+        assert bad_rev_rejected
+
+        // 4. 3-node cycle detection (TASK-1 -> TASK-2 -> TASK-3 -> TASK-1) + self-dep repair
+        let t2 = backlog_blood.types.Task { id: "TASK-2", title: "Middle", status: "To Do", dependencies: ["TASK-3"], created_date: "2026-12-30" }
+        let t3 = backlog_blood.types.Task { id: "TASK-3", title: "Leaf", status: "To Do", dependencies: ["TASK-1", "TASK-3"], created_date: "2026-12-30" }
+        let _ = st2.save_task(move t2)?
+        let _ = st2.save_task(move t3)?
+        let active = st2.load_active_tasks()
+        let rep = backlog_blood.analysis.run_doctor(active.view_of(), [], [], "task")
+        let saw_cycle = false
+        let saw_self = false
+        for iss in rep.issues {
+            if iss.code == "cyclic_dependency" { saw_cycle = true }
+            if iss.code == "self_dependency" { saw_self = true }
+        }
+        assert saw_cycle
+        assert saw_self
+
+        // 5. Transitive dependency graph & reverse Dependents
+        let view_txt = backlog_blood.analysis.format_task_view_plain(s1, active.view_of(), st2.config)
+        assert view_txt.contains("Depends on (1 direct,")
+        assert view_txt.contains("Dependents (1 direct,")
+        assert view_txt.contains("(cycle)")
+
+        // 6. doctor --fix removes self-dependency
+        let fixed = backlog_blood.analysis.repair_doctor(st2)
+        assert fixed.fixed_count >= 1
+        let still_self = false
+        for iss in fixed.issues {
+            if iss.code == "self_dependency" { still_self = true }
+        }
+        assert !still_self
+    }
+}

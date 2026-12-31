@@ -1,0 +1,44 @@
+namespace backlog_blood.mcp_server
+
+test "MCP initialize, tools/list, and tools/call" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("backlog_mcp_test_")?
+        defer { try { tmp.close()? } catch { _ => () } }
+        let root = tmp.path().clone()
+        let _ = backlog_blood.store.init_project(root, "McpDemo", "backlog", "task", 6420, .None, false, 30, false, false, .None)?
+
+        let r_init = handle_message(root, r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
+        assert r_init is .Some(s) && s.contains("protocolVersion")
+
+        let r_tools = handle_message(root, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
+        assert r_tools is .Some(s) && s.contains("task_create")
+
+        let r_create = handle_message(root, r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"task_create","arguments":{"title":"Hello MCP","priority":"high"}}}"#)
+        assert r_create is .Some(s) && s.contains("Created task TASK-1")
+
+        let r_list = handle_message(root, r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"task_list","arguments":{}}}"#)
+        assert r_list is .Some(s) && s.contains("Hello MCP")
+
+        let r_search = handle_message(root, r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"task_search","arguments":{"query":"MCP"}}}"#)
+        assert r_search is .Some(s) && s.contains("TASK-1")
+
+        let r_view = handle_message(root, r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"task_view","arguments":{"id":"1"}}}"#)
+        assert r_view is .Some(s) && s.contains("Hello MCP")
+
+        let r_res = handle_message(root, r#"{"jsonrpc":"2.0","id":7,"method":"resources/read","params":{"uri":"backlog://workflow/overview"}}"#)
+        assert r_res is .Some(s) && s.contains("Workflow Overview")
+
+        let r_dod = handle_message(root, r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"definition_of_done_defaults_upsert","arguments":{"items":"tests pass,lint clean"}}}"#)
+        assert r_dod is .Some(s) && s.contains("Updated Definition of Done")
+
+        let r_inst = handle_message(root, r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"get_backlog_instructions","arguments":{"guide":"overview"}}}"#)
+        assert r_inst is .Some(s) && s.contains("Workflow Overview")
+
+        let r_doc = handle_message(root, r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"document_create","arguments":{"title":"Spec"}}}"#)
+        assert r_doc is .Some(s) && s.contains("doc-001")
+        let r_darch = handle_message(root, r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"document_archive","arguments":{"id":"doc-001"}}}"#)
+        assert r_darch is .Some(s) && s.contains("Archived document")
+        let r_drest = handle_message(root, r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"document_restore","arguments":{"id":"doc-001"}}}"#)
+        assert r_drest is .Some(s) && s.contains("Restored document")
+    }
+}

@@ -1,0 +1,1219 @@
+namespace backlog_blood.store
+
+// File system store for Backlog.md repositories.
+// Supports project discovery, init, ID normalization, atomic saves,
+// and full CRUD for tasks, drafts, documents, decisions, milestones, and workspaces.
+
+pub struct ProjectStore {
+    root_dir: str = ""
+    backlog_dir: str = ""
+    config_path: str = ""
+    config: backlog_blood.types.BacklogConfig = backlog_blood.types.BacklogConfig {}
+}
+
+pub fn ProjectStore.tasks_dir(s: ProjectStore) -> str {
+    std.path.join(s.backlog_dir, "tasks")
+}
+
+pub fn ProjectStore.completed_dir(s: ProjectStore) -> str {
+    std.path.join(s.backlog_dir, "completed")
+}
+
+pub fn ProjectStore.archive_tasks_dir(s: ProjectStore) -> str {
+    std.path.join(std.path.join(s.backlog_dir, "archive"), "tasks")
+}
+
+pub fn ProjectStore.archive_drafts_dir(s: ProjectStore) -> str {
+    std.path.join(std.path.join(s.backlog_dir, "archive"), "drafts")
+}
+
+pub fn ProjectStore.archive_docs_dir(s: ProjectStore) -> str {
+    std.path.join(std.path.join(s.backlog_dir, "archive"), "docs")
+}
+
+pub fn ProjectStore.archive_decisions_dir(s: ProjectStore) -> str {
+    std.path.join(std.path.join(s.backlog_dir, "archive"), "decisions")
+}
+
+pub fn ProjectStore.archive_milestones_dir(s: ProjectStore) -> str {
+    std.path.join(std.path.join(s.backlog_dir, "archive"), "milestones")
+}
+
+pub fn ProjectStore.drafts_dir(s: ProjectStore) -> str {
+    std.path.join(s.backlog_dir, "drafts")
+}
+
+pub fn ProjectStore.docs_dir(s: ProjectStore) -> str {
+    std.path.join(s.backlog_dir, "docs")
+}
+
+pub fn ProjectStore.decisions_dir(s: ProjectStore) -> str {
+    std.path.join(s.backlog_dir, "decisions")
+}
+
+pub fn ProjectStore.milestones_dir(s: ProjectStore) -> str {
+    std.path.join(s.backlog_dir, "milestones")
+}
+
+pub fn get_cwd() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("BACKLOG_CWD") is .Some(v) {
+        if v.trim().len() > 0 { return v.trim() }
+    }
+    try {
+        std.sys.Fs.resolve(".")?
+    } catch { _ => "." }
+}
+
+priv fn civil_from_days(z_in: i64) -> (i64, u64, u64) {
+    let z = z_in + 719468
+    let era = if z >= 0 { z / 146097 } else { (z - 146096) / 146097 }
+    let doe = (z - era * 146097).to_u64()
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe.to_i64() + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let yr = if m <= 2 { y + 1 } else { y }
+    (yr, m, d)
+}
+
+priv fn pad2(n: u64) -> str {
+    if n < 10 { "0${std.text.show(n)}" } else { std.text.show(n) }
+}
+
+pub fn current_date_utc() -> str needs { std.sys.Clock } {
+    let secs = std.sys.Clock.wall().ns / 1000000000
+    let days = if secs >= 0 { secs / 86400 } else { (secs - 86399) / 86400 }
+    let cal = civil_from_days(days)
+    "${std.text.show(cal.0)}-${pad2(cal.1)}-${pad2(cal.2)}"
+}
+
+pub fn current_timestamp_utc() -> str needs { std.sys.Clock } {
+    let secs = std.sys.Clock.wall().ns / 1000000000
+    let days = if secs >= 0 { secs / 86400 } else { (secs - 86399) / 86400 }
+    let sod = (secs - days * 86400).to_u64()
+    let hh = sod / 3600
+    let mm = (sod % 3600) / 60
+    let cal = civil_from_days(days)
+    "${std.text.show(cal.0)}-${pad2(cal.1)}-${pad2(cal.2)} ${pad2(hh)}:${pad2(mm)}"
+}
+
+pub fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { _ => false }
+}
+
+pub fn find_project_root(start_dir: str) -> Option<(str, str, str)> needs { std.sys.Fs } {
+    let dir = start_dir.clone()
+    loop (iters: u64 = 0, cur: str = dir) {
+        if iters > 64 { break .None }
+        let candidates: [(str, str); 4] = [
+            (std.path.join(cur, "backlog"), std.path.join(std.path.join(cur, "backlog"), "config.yml")),
+            (std.path.join(cur, ".backlog"), std.path.join(std.path.join(cur, ".backlog"), "config.yml")),
+            (std.path.join(cur, "backlog"), std.path.join(cur, "backlog.config.yml")),
+            (std.path.join(cur, "backlog"), std.path.join(cur, "backlog.config.yaml")),
+        ]
+        for pair in candidates {
+            if fs_exists(pair.1) {
+                return .Some((cur.clone(), pair.0.clone(), pair.1.clone()))
+            }
+        }
+        let parent = try { std.path.parent(cur)? } catch { _ => break .None }
+        if parent == cur || parent.len() == 0 {
+            break .None
+        }
+        continue(iters + 1, parent)
+    }
+}
+
+pub fn ProjectStore.open(start_dir: str) -> ProjectStore needs { std.sys.Fs } fails { backlog_blood.types.StoreError } {
+    let found = find_project_root(start_dir)
+    match found {
+        .Some((root, bdir, cpath)) => {
+            let txt = try { std.sys.Fs.read_text(cpath)? } catch { _ => fail backlog_blood.types.StoreError { message: "Failed to read config: ${cpath}" } }
+            let cfg = backlog_blood.yaml_fm.parse_config(txt)
+            ProjectStore {
+                root_dir: root,
+                backlog_dir: bdir,
+                config_path: cpath,
+                config: cfg,
+            }
+        }
+        .None => fail backlog_blood.types.StoreError {
+            message: "No Backlog.md project found. Run `backlog init` to initialize one.",
+        },
+    }
+}
+
+pub fn atomic_write_text(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try { std.path.parent(path)? }) is .Ok(p) {
+        if p.len() > 0 && !fs_exists(p) {
+            std.sys.Fs.make_dir_all(p)?
+        }
+    }
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(content).view_of())?
+}
+
+pub fn save_config(s: ProjectStore) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let original = if fs_exists(s.config_path) {
+        try { std.sys.Fs.read_text(s.config_path)? } catch { _ => "" }
+    } else { "" }
+    let text = backlog_blood.yaml_fm.serialize_config_preserving(s.config, original)
+    let lock_path = "${s.config_path}.lock"
+    let lock_opt: Option<std.sys.Fs.Lock> = try { .Some(std.sys.Fs.lock_path(lock_path, .Exclusive)?) } catch { _ => .None }
+    let wr: Result<(), std.sys.IoError> = try { atomic_write_text(s.config_path, text)?; .Ok(()) } catch { e => .Err(e) }
+    match move lock_opt { .Some(lk) => std.sys.Fs.Lock.release(move lk), .None => () }
+    remove_file_if_exists(lock_path)
+    match wr {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+}
+
+pub fn init_project_with_options(
+    root_dir: str,
+    project_name: str,
+    backlog_dir_name: str,
+    config_location: str,
+    task_prefix: str,
+    default_port: u64,
+    zero_padded_ids: Option<u64>,
+    check_active_branches: bool,
+    active_branch_days: u64,
+    bypass_git_hooks: bool,
+    auto_open_browser: bool,
+    filesystem_only: bool,
+    default_editor: Option<str>,
+) -> ProjectStore needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bdir = std.path.join(root_dir, backlog_dir_name)
+    let dirs = [
+        bdir.clone(),
+        std.path.join(bdir, "tasks"),
+        std.path.join(bdir, "completed"),
+        std.path.join(bdir, "drafts"),
+        std.path.join(bdir, "docs"),
+        std.path.join(bdir, "decisions"),
+        std.path.join(bdir, "milestones"),
+        std.path.join(std.path.join(bdir, "archive"), "tasks"),
+        std.path.join(std.path.join(bdir, "archive"), "drafts"),
+        std.path.join(std.path.join(bdir, "archive"), "docs"),
+        std.path.join(std.path.join(bdir, "archive"), "decisions"),
+        std.path.join(std.path.join(bdir, "archive"), "milestones"),
+    ]
+    for d in dirs {
+        std.sys.Fs.make_dir_all(d)?
+    }
+    let cfg = backlog_blood.types.default_config(project_name)
+    cfg.backlog_directory = backlog_dir_name.clone()
+    cfg.task_prefix = if task_prefix.len() > 0 { task_prefix.clone() } else { "task" }
+    cfg.default_port = if default_port > 0 { default_port } else { 6420 }
+    cfg.zero_padded_ids = zero_padded_ids
+    cfg.check_active_branches = check_active_branches
+    cfg.active_branch_days = active_branch_days
+    cfg.bypass_git_hooks = bypass_git_hooks
+    cfg.auto_open_browser = auto_open_browser
+    cfg.filesystem_only = filesystem_only
+    cfg.default_editor = default_editor.clone()
+    let cpath = if std.text.eq_ignore_ascii_case(config_location, "root") {
+        std.path.join(root_dir, "backlog.config.yml")
+    } else {
+        std.path.join(bdir, "config.yml")
+    }
+    let store = ProjectStore {
+        root_dir: root_dir.clone(),
+        backlog_dir: bdir.clone(),
+        config_path: cpath.clone(),
+        config: cfg,
+    }
+    save_config(store)?
+    let readme_path = std.path.join(bdir, "readme.md")
+    if !fs_exists(readme_path) {
+        let rm = "# ${project_name} Backlog\n\nManaged by Backlog.md (Blood port).\n"
+        atomic_write_text(readme_path, rm)?
+    }
+    store
+}
+
+pub fn init_project(
+    root_dir: str,
+    project_name: str,
+    backlog_dir_name: str,
+    task_prefix: str,
+    default_port: u64,
+    zero_padded_ids: Option<u64>,
+    check_active_branches: bool,
+    active_branch_days: u64,
+    bypass_git_hooks: bool,
+    auto_open_browser: bool,
+    default_editor: Option<str>,
+) -> ProjectStore needs { std.sys.Fs } fails { std.sys.IoError } {
+    init_project_with_options(
+        root_dir, project_name, backlog_dir_name, "folder", task_prefix, default_port,
+        zero_padded_ids, check_active_branches, active_branch_days, bypass_git_hooks,
+        auto_open_browser, false, default_editor,
+    )?
+}
+
+pub fn slugify_title(title: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(title.len())
+    let last_dash = false
+    for i in 0..title.len() {
+        let b = title.byte(i)
+        if (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 {
+            out.push_byte(b)
+            last_dash = false
+        } else if b == 45 || b == 32 || b == 47 || b == 58 || b == 46 {
+            if !last_dash && out.len() > 0 {
+                out.push_byte(45)
+                last_dash = true
+            }
+        }
+    }
+    let s = try { out.to_str()? } catch { _ => "task" }
+    let trimmed = if s.ends_with("-") { s[0..s.len() - 1].clone() } else { s }
+    if trimmed.len() == 0 { "task" }
+    else if trimmed.len() > 80 { trimmed[0..80].clone() }
+    else { trimmed }
+}
+
+pub fn format_padded_num(num: u64, pad: Option<u64>) -> str {
+    let s = std.text.show(num)
+    match pad {
+        .Some(width) => {
+            if s.len() >= width { return s }
+            let out = std.bytes.Bytes.with_capacity(width)
+            for _ in 0..(width - s.len()) {
+                out.push_byte(48)
+            }
+            out.push_str(s)
+            try { out.to_str()? } catch { _ => s }
+        }
+        .None => s,
+    }
+}
+
+pub fn extract_numeric_part(id: str) -> u64 {
+    let low = std.text.ascii_lower_str(id.trim())
+    let start = loop (i: u64 = 0) {
+        if i >= low.len() { break low.len() }
+        let b = low.byte(i)
+        if b >= 48 && b <= 57 { break i }
+        continue(i + 1)
+    }
+    if start >= low.len() { return 0 }
+    let end = loop (j: u64 = start) {
+        if j >= low.len() { break j }
+        let b = low.byte(j)
+        if b >= 48 && b <= 57 { continue(j + 1) }
+        break j
+    }
+    try { std.num.parse_u64(low[start..end])? } catch { _ => 0 }
+}
+
+pub fn extract_subtask_suffix(id: str) -> str {
+    let low = std.text.ascii_lower_str(id.trim())
+    match try { low.find(".")? } {
+        .Ok(dot) => low[dot..low.len()].clone(),
+        .Err(_) => "",
+    }
+}
+
+pub fn normalize_entity_id(raw_id: str, prefix: str) -> str {
+    let t = raw_id.trim()
+    if t.len() == 0 { return "" }
+    // If already has letters-digits format, keep upper prefix and normalized digits
+    let dash = try { t.find("-")? }
+    match dash {
+        .Ok(d) => {
+            let p = std.text.ascii_upper_str(t[0..d].clone())
+            let rest = t[d + 1..t.len()].clone()
+            "${p}-${rest}"
+        }
+        .Err(_) => {
+            let p = std.text.ascii_upper_str(prefix)
+            "${p}-${t}"
+        }
+    }
+}
+
+pub fn ids_match(a: str, b: str, default_prefix: str) -> bool {
+    let al = std.text.ascii_lower_str(a.trim())
+    let bl = std.text.ascii_lower_str(b.trim())
+    if al == bl { return true }
+    let na = std.text.ascii_lower_str(normalize_entity_id(a, default_prefix))
+    let nb = std.text.ascii_lower_str(normalize_entity_id(b, default_prefix))
+    if na == nb { return true }
+    // Numeric fallback without leading zeros (e.g. BACK-007 == 7 == task-7)
+    let an = extract_numeric_part(a)
+    let bn = extract_numeric_part(b)
+    if an > 0 && an == bn {
+        let asuf = extract_subtask_suffix(a)
+        let bsuf = extract_subtask_suffix(b)
+        if asuf == bsuf { return true }
+    }
+    false
+}
+
+priv fn is_markdown_item(name: str) -> bool {
+    if !name.ends_with(".md") { return false }
+    let low = std.text.ascii_lower_str(name)
+    low != "readme.md" && low != ".gitkeep"
+}
+
+pub fn load_tasks_from_dir(dir: str, source: backlog_blood.types.TaskSource) -> Vec<backlog_blood.types.Task> needs { std.sys.Fs } {
+    let out: Vec<backlog_blood.types.Task> = []
+    if !fs_exists(dir) { return out }
+    let entries = try { std.sys.Fs.list(dir)? } catch { _ => return out }
+    for e in entries {
+        if !is_markdown_item(e.name) { continue }
+        let full = std.path.join(dir, e.name)
+        let txt = try { std.sys.Fs.read_text(full)? } catch { _ => continue }
+        let t = backlog_blood.markdown.parse_task(txt)
+        t.file_path = full
+        t.source = source
+        out.push(t)
+    }
+    out.sort_by { (a: backlog_blood.types.Task, b: backlog_blood.types.Task) -> std.Ordering =>
+        let na = extract_numeric_part(a.id)
+        let nb = extract_numeric_part(b.id)
+        if na < nb { .Less }
+        else if na > nb { .Greater }
+        else if a.id < b.id { .Less }
+        else if a.id > b.id { .Greater }
+        else { .Equal }
+    }
+    out
+}
+
+pub fn ProjectStore.load_active_tasks(s: ProjectStore) -> Vec<backlog_blood.types.Task> needs { std.sys.Fs } {
+    load_tasks_from_dir(s.tasks_dir(), .Local)
+}
+
+pub fn ProjectStore.load_completed_tasks(s: ProjectStore) -> Vec<backlog_blood.types.Task> needs { std.sys.Fs } {
+    load_tasks_from_dir(s.completed_dir(), .Archived)
+}
+
+pub fn ProjectStore.load_archived_tasks(s: ProjectStore) -> Vec<backlog_blood.types.Task> needs { std.sys.Fs } {
+    let out = load_tasks_from_dir(s.archive_tasks_dir(), .Archived)
+    let completed = load_tasks_from_dir(s.completed_dir(), .Archived)
+    for t in move completed {
+        out.push(t)
+    }
+    out
+}
+
+pub fn ProjectStore.load_all_local_tasks(s: ProjectStore) -> Vec<backlog_blood.types.Task> needs { std.sys.Fs } {
+    let out = s.load_active_tasks()
+    let arch = s.load_archived_tasks()
+    for t in move arch {
+        out.push(t)
+    }
+    out
+}
+
+pub fn ProjectStore.load_drafts(s: ProjectStore) -> Vec<backlog_blood.types.Task> needs { std.sys.Fs } {
+    load_tasks_from_dir(s.drafts_dir(), .Local)
+}
+
+priv fn load_docs_recursive(base: str, dir: str, mut out: Vec<backlog_blood.types.Document>) needs { std.sys.Fs } {
+    if !fs_exists(dir) { return }
+    let entries = try { std.sys.Fs.list(dir)? } catch { _ => return }
+    for e in entries {
+        let full = std.path.join(dir, e.name)
+        if e.kind is .Dir {
+            load_docs_recursive(base, full, mut out)
+        } else if e.name.ends_with(".md") {
+            let txt = try { std.sys.Fs.read_text(full)? } catch { _ => continue }
+            let rel = std.path.relative(base, full)
+            let rel_dot = if rel.starts_with("./") { rel } else { "./${rel}" }
+            let d = backlog_blood.markdown.parse_document(txt, rel_dot)
+            d.file_path = full
+            out.push(d)
+        }
+    }
+}
+
+pub fn ProjectStore.load_docs(s: ProjectStore) -> Vec<backlog_blood.types.Document> needs { std.sys.Fs } {
+    let out: Vec<backlog_blood.types.Document> = []
+    let ddir = s.docs_dir()
+    load_docs_recursive(ddir, ddir, mut out)
+    out
+}
+
+pub fn ProjectStore.load_decisions(s: ProjectStore) -> Vec<backlog_blood.types.Decision> needs { std.sys.Fs } {
+    let out: Vec<backlog_blood.types.Decision> = []
+    let dir = s.decisions_dir()
+    if !fs_exists(dir) { return out }
+    let entries = try { std.sys.Fs.list(dir)? } catch { _ => return out }
+    for e in entries {
+        if !is_markdown_item(e.name) { continue }
+        let full = std.path.join(dir, e.name)
+        let txt = try { std.sys.Fs.read_text(full)? } catch { _ => continue }
+        let d = backlog_blood.markdown.parse_decision(txt)
+        d.file_path = full
+        out.push(d)
+    }
+    out
+}
+
+pub fn ProjectStore.load_milestones(s: ProjectStore) -> Vec<backlog_blood.types.Milestone> needs { std.sys.Fs } {
+    let out: Vec<backlog_blood.types.Milestone> = []
+    let dir = s.milestones_dir()
+    if fs_exists(dir) {
+        let entries = try { std.sys.Fs.list(dir)? } catch { _ => [] }
+        for e in entries {
+            if !is_markdown_item(e.name) { continue }
+            let full = std.path.join(dir, e.name)
+            let txt = try { std.sys.Fs.read_text(full)? } catch { _ => continue }
+            let m = backlog_blood.markdown.parse_milestone(txt)
+            m.file_path = full
+            m.archived = false
+            out.push(m)
+        }
+    }
+    out
+}
+
+pub fn ProjectStore.load_all_milestones(s: ProjectStore) -> Vec<backlog_blood.types.Milestone> needs { std.sys.Fs } {
+    let out = s.load_milestones()
+    for m in move s.list_archived_milestones() {
+        out.push(m)
+    }
+    out
+}
+
+pub fn ProjectStore.next_task_id(s: ProjectStore) -> str needs { std.sys.Fs } {
+    let max_num: u64 = 0
+    let all = s.load_all_local_tasks()
+    for t in all {
+        let n = extract_numeric_part(t.id)
+        if n > max_num { max_num = n }
+    }
+    let prefix = std.text.ascii_upper_str(s.config.task_prefix)
+    let num_str = format_padded_num(max_num + 1, s.config.zero_padded_ids)
+    "${prefix}-${num_str}"
+}
+
+pub fn ProjectStore.next_draft_id(s: ProjectStore) -> str needs { std.sys.Fs } {
+    let max_num: u64 = 0
+    for d in s.load_drafts() {
+        let n = extract_numeric_part(d.id)
+        if n > max_num { max_num = n }
+    }
+    let num_str = format_padded_num(max_num + 1, s.config.zero_padded_ids)
+    "DRAFT-${num_str}"
+}
+
+pub fn ProjectStore.next_doc_id(s: ProjectStore) -> str needs { std.sys.Fs } {
+    let max_num: u64 = 0
+    for d in s.load_docs() {
+        if std.text.ascii_lower_str(d.id).starts_with("doc-") {
+            let n = extract_numeric_part(d.id)
+            if n > max_num { max_num = n }
+        }
+    }
+    let num_str = format_padded_num(max_num + 1, .Some(3))
+    "doc-${num_str}"
+}
+
+pub fn ProjectStore.next_decision_id(s: ProjectStore) -> str needs { std.sys.Fs } {
+    let max_num: u64 = 0
+    for d in s.load_decisions() {
+        let n = extract_numeric_part(d.id)
+        if n > max_num { max_num = n }
+    }
+    let num_str = std.text.show(max_num + 1)
+    "decision-${num_str}"
+}
+
+pub fn ProjectStore.next_milestone_id(s: ProjectStore) -> str needs { std.sys.Fs } {
+    let max_num: u64 = 0
+    for m in s.load_milestones() {
+        let n = extract_numeric_part(m.id)
+        if n > max_num { max_num = n }
+    }
+    "m-${std.text.show(max_num + 1)}"
+}
+
+pub fn task_filename(id: str, title: str) -> str {
+    let low_id = std.text.ascii_lower_str(id.trim())
+    let slug = slugify_title(title)
+    "${low_id} - ${slug}.md"
+}
+
+pub fn ProjectStore.find_task(s: ProjectStore, raw_id: str) -> Option<backlog_blood.types.Task> needs { std.sys.Fs } {
+    let all = s.load_active_tasks()
+    for t in move all {
+        if ids_match(t.id, raw_id, s.config.task_prefix) {
+            return .Some(t)
+        }
+    }
+    let arch = s.load_archived_tasks()
+    for t in move arch {
+        if ids_match(t.id, raw_id, s.config.task_prefix) {
+            return .Some(t)
+        }
+    }
+    .None
+}
+
+// Fast single-task lookup that scans filenames before reading full file contents
+pub fn ProjectStore.find_task_fast(s: ProjectStore, raw_id: str) -> Option<backlog_blood.types.Task> needs { std.sys.Fs } {
+    let dirs: [(str, backlog_blood.types.TaskSource); 3] = [
+        (s.tasks_dir(), .Local),
+        (s.archive_tasks_dir(), .Archived),
+        (s.completed_dir(), .Archived),
+    ]
+    for pair in dirs {
+        if !fs_exists(pair.0) { continue }
+        let entries = try { std.sys.Fs.list(pair.0)? } catch { _ => continue }
+        for e in entries {
+            if !is_markdown_item(e.name) { continue }
+            let id_part = match try { e.name.find(" - ")? } {
+                .Ok(idx) => e.name[0..idx].clone(),
+                .Err(_) => e.name[0..e.name.len() - 3].clone(),
+            }
+            if ids_match(id_part, raw_id, s.config.task_prefix) {
+                let full = std.path.join(pair.0, e.name)
+                let txt = try { std.sys.Fs.read_text(full)? } catch { _ => continue }
+                let t = backlog_blood.markdown.parse_task(txt)
+                t.file_path = full
+                t.source = pair.1
+                return .Some(t)
+            }
+        }
+    }
+    s.find_task(raw_id)
+}
+
+pub fn ProjectStore.save_task_checked(
+    s: ProjectStore,
+    move t: backlog_blood.types.Task,
+    expected_revision: Option<str>,
+) -> backlog_blood.types.Task needs { std.sys.Fs } fails { backlog_blood.types.StoreError } {
+    let target_dir = if t.source is .Archived { s.archive_tasks_dir() } else { s.tasks_dir() }
+    let target_path = if t.file_path.len() > 0 { t.file_path.clone() } else { std.path.join(target_dir, task_filename(t.id, t.title)) }
+    let lock_path = "${target_path}.lock"
+    let lock_opt: Option<std.sys.Fs.Lock> = try { .Some(std.sys.Fs.lock_path(lock_path, .Exclusive)?) } catch { _ => .None }
+
+    if expected_revision is .Some(exp) {
+        if fs_exists(target_path) {
+            let cur_txt = try { std.sys.Fs.read_text(target_path)? } catch { _ => "" }
+            let cur_rev = backlog_blood.markdown.compute_revision(cur_txt)
+            if cur_rev != exp {
+                match move lock_opt { .Some(lk) => std.sys.Fs.Lock.release(move lk), .None => () }
+                remove_file_if_exists(lock_path)
+                fail backlog_blood.types.StoreError {
+                    message: "Task ${t.id} changed on disk (expected revision ${exp}, found ${cur_rev})",
+                }
+            }
+        }
+    }
+
+    let content = backlog_blood.markdown.serialize_task(t)
+    let res: Result<(), ()> = try { atomic_write_text(target_path, content)?; .Ok(()) } catch { _ => .Err(()) }
+    match move lock_opt { .Some(lk) => std.sys.Fs.Lock.release(move lk), .None => () }
+    remove_file_if_exists(lock_path)
+    match res {
+        .Ok(_) => {
+            t.file_path = target_path
+            t.revision = backlog_blood.markdown.compute_revision(content)
+            t
+        }
+        .Err(_) => fail backlog_blood.types.StoreError { message: "Failed to write task ${t.id}" },
+    }
+}
+
+pub fn ProjectStore.ask_question(
+    s: ProjectStore,
+    raw_id: str,
+    question: str,
+    author: Option<str>,
+) -> backlog_blood.types.Task needs { std.sys.Fs, std.sys.Clock } fails { backlog_blood.types.StoreError } {
+    if question.trim().len() == 0 {
+        fail backlog_blood.types.StoreError { message: "Question text cannot be empty." }
+    }
+    let found = s.find_task_fast(raw_id)
+    match move found {
+        .Some(t) => {
+            let next_idx: u64 = 1
+            for q in t.questions {
+                if q.index >= next_idx { next_idx = q.index + 1 }
+            }
+            let now = current_timestamp_utc()
+            t.questions.push(backlog_blood.types.TaskQuestion {
+                index: next_idx,
+                body: question.trim(),
+                created_date: now.clone(),
+                author: author.clone(),
+            })
+            t.updated_date = .Some(now)
+            s.save_task_checked(move t, .None)?
+        }
+        .None => fail backlog_blood.types.StoreError { message: "Task not found: ${raw_id}" },
+    }
+}
+
+pub fn ProjectStore.answer_question(
+    s: ProjectStore,
+    raw_id: str,
+    q_index: u64,
+    answer: str,
+    author: Option<str>,
+) -> backlog_blood.types.Task needs { std.sys.Fs, std.sys.Clock } fails { backlog_blood.types.StoreError } {
+    if answer.trim().len() == 0 {
+        fail backlog_blood.types.StoreError { message: "Answer text cannot be empty." }
+    }
+    let found = s.find_task_fast(raw_id)
+    match move found {
+        .Some(t) => {
+            let now = current_timestamp_utc()
+            let updated = false
+            for i in 0..t.questions.len() {
+                if t.questions[i].index == q_index {
+                    t.questions[i].answer = .Some(backlog_blood.types.TaskQuestionMessage {
+                        body: answer.trim(),
+                        created_date: now.clone(),
+                        author: author.clone(),
+                    })
+                    updated = true
+                    break
+                }
+            }
+            if !updated {
+                fail backlog_blood.types.StoreError { message: "Question Q${std.text.show(q_index)} not found on ${t.id}" }
+            }
+            t.updated_date = .Some(now)
+            s.save_task_checked(move t, .None)?
+        }
+        .None => fail backlog_blood.types.StoreError { message: "Task not found: ${raw_id}" },
+    }
+}
+
+pub fn ProjectStore.promote_answer_with_decision(
+    s: ProjectStore,
+    raw_id: str,
+    q_index: u64,
+    title_opt: Option<str>,
+    custom_decision: Option<str>,
+) -> (backlog_blood.types.Task, backlog_blood.types.Decision) needs { std.sys.Fs, std.sys.Clock } fails { backlog_blood.types.StoreError } {
+    let found = s.find_task_fast(raw_id)
+    match move found {
+        .Some(t) => {
+            let q_pos: Option<u64> = .None
+            for i in 0..t.questions.len() {
+                if t.questions[i].index == q_index { q_pos = .Some(i); break }
+            }
+            let pos = match q_pos {
+                .Some(p) => p,
+                .None => fail backlog_blood.types.StoreError { message: "Question Q${std.text.show(q_index)} not found on ${t.id}" },
+            }
+            let q_body = t.questions[pos].body.clone()
+            let ans_body = match t.questions[pos].answer {
+                .Some(a) => a.body.clone(),
+                .None => fail backlog_blood.types.StoreError { message: "Question Q${std.text.show(q_index)} has no answer yet." },
+            }
+            let dec_body = match custom_decision {
+                .Some(cd) => if cd.trim().len() > 0 { cd.clone() } else { ans_body },
+                .None => ans_body,
+            }
+            let dec_id = s.next_decision_id()
+            let dec_title = title_opt.clone() ?? (if q_body.len() > 72 { q_body[0..72].clone() } else { q_body.clone() })
+            let dec = backlog_blood.types.Decision {
+                id: dec_id.clone(),
+                title: dec_title,
+                date: current_date_utc(),
+                status: "accepted",
+                source_question: .Some("${t.id}#Q${std.text.show(q_index)}"),
+                context: "From ${t.id} Q${std.text.show(q_index)}:\n${q_body}",
+                decision: dec_body,
+                consequences: "Promoted from task ${t.id} question Q${std.text.show(q_index)}.",
+            }
+            let saved_dec = try { s.save_decision(move dec)? } catch {
+                _ => fail backlog_blood.types.StoreError { message: "Failed to save promoted decision" }
+            }
+            t.questions[pos].decision_id = .Some(saved_dec.id.clone())
+            t.updated_date = .Some(current_timestamp_utc())
+            let saved_task = s.save_task_checked(move t, .None)?
+            (saved_task, saved_dec)
+        }
+        .None => fail backlog_blood.types.StoreError { message: "Task not found: ${raw_id}" },
+    }
+}
+
+pub fn ProjectStore.promote_answer(
+    s: ProjectStore,
+    raw_id: str,
+    q_index: u64,
+    title_opt: Option<str>,
+) -> (backlog_blood.types.Task, backlog_blood.types.Decision) needs { std.sys.Fs, std.sys.Clock } fails { backlog_blood.types.StoreError } {
+    s.promote_answer_with_decision(raw_id, q_index, title_opt, .None)?
+}
+
+pub fn ProjectStore.save_task(s: ProjectStore, move t: backlog_blood.types.Task) -> backlog_blood.types.Task needs { std.sys.Fs } fails { std.sys.IoError } {
+    let target_dir = if t.source is .Archived { s.archive_tasks_dir() } else { s.tasks_dir() }
+    let target_path = if t.file_path.len() > 0 { t.file_path.clone() } else { std.path.join(target_dir, task_filename(t.id, t.title)) }
+    let content = backlog_blood.markdown.serialize_task(t)
+    atomic_write_text(target_path, content)?
+    t.file_path = target_path
+    t.revision = backlog_blood.markdown.compute_revision(content)
+    t
+}
+
+pub fn ProjectStore.save_draft(s: ProjectStore, move d: backlog_blood.types.Task) -> backlog_blood.types.Task needs { std.sys.Fs } fails { std.sys.IoError } {
+    let target_path = if d.file_path.len() > 0 { d.file_path.clone() } else { std.path.join(s.drafts_dir(), task_filename(d.id, d.title)) }
+    let content = backlog_blood.markdown.serialize_task(d)
+    atomic_write_text(target_path, content)?
+    d.file_path = target_path
+    d.revision = backlog_blood.markdown.compute_revision(content)
+    d
+}
+
+pub fn remove_file_if_exists(path: str) needs { std.sys.Fs } {
+    if path.len() > 0 && fs_exists(path) {
+        try {
+            std.sys.Fs.remove(path)?
+        } catch { _ => () }
+    }
+}
+
+pub fn ProjectStore.archive_task(s: ProjectStore, raw_id: str) -> backlog_blood.types.Task needs { std.sys.Fs, std.sys.Clock } fails { backlog_blood.types.StoreError } {
+    let found = s.find_task_fast(raw_id)
+    match move found {
+        .Some(t) => {
+            if t.source is .Archived { return t }
+            let old_path = t.file_path.clone()
+            let new_path = std.path.join(s.archive_tasks_dir(), task_filename(t.id, t.title))
+            t.source = .Archived
+            t.file_path = new_path
+            t.updated_date = .Some(current_timestamp_utc())
+            let saved = try { s.save_task(move t)? } catch { _ => fail backlog_blood.types.StoreError { message: "Failed to archive task ${raw_id}" } }
+            if old_path != saved.file_path {
+                remove_file_if_exists(old_path)
+            }
+            saved
+        }
+        .None => fail backlog_blood.types.StoreError { message: "Task not found: ${raw_id}" },
+    }
+}
+
+pub fn ProjectStore.restore_task(s: ProjectStore, raw_id: str) -> backlog_blood.types.Task needs { std.sys.Fs, std.sys.Clock } fails { backlog_blood.types.StoreError } {
+    let found = s.find_task_fast(raw_id)
+    match move found {
+        .Some(t) => {
+            if t.source is .Local { return t }
+            let old_path = t.file_path.clone()
+            let new_path = std.path.join(s.tasks_dir(), task_filename(t.id, t.title))
+            t.source = .Local
+            t.file_path = new_path
+            t.updated_date = .Some(current_timestamp_utc())
+            let saved = try { s.save_task(move t)? } catch { _ => fail backlog_blood.types.StoreError { message: "Failed to restore task ${raw_id}" } }
+            if old_path != saved.file_path {
+                remove_file_if_exists(old_path)
+            }
+            saved
+        }
+        .None => fail backlog_blood.types.StoreError { message: "Task not found: ${raw_id}" },
+    }
+}
+
+pub fn ProjectStore.delete_task(s: ProjectStore, raw_id: str) -> str needs { std.sys.Fs } fails { backlog_blood.types.StoreError } {
+    let found = s.find_task_fast(raw_id)
+    match found {
+        .Some(t) => {
+            let id = t.id.clone()
+            remove_file_if_exists(t.file_path)
+            id
+        }
+        .None => fail backlog_blood.types.StoreError { message: "Task not found: ${raw_id}" },
+    }
+}
+
+pub fn ProjectStore.demote_task(s: ProjectStore, raw_id: str) -> backlog_blood.types.Task needs { std.sys.Fs, std.sys.Clock } fails { backlog_blood.types.StoreError } {
+    let found = s.find_task_fast(raw_id)
+    match move found {
+        .Some(t) => {
+            let old_path = t.file_path.clone()
+            let draft_id = s.next_draft_id()
+            t.id = draft_id
+            t.status = "Draft"
+            t.source = .Local
+            t.file_path = std.path.join(s.drafts_dir(), task_filename(t.id, t.title))
+            t.updated_date = .Some(current_timestamp_utc())
+            let saved = try { s.save_draft(move t)? } catch { _ => fail backlog_blood.types.StoreError { message: "Failed to demote task ${raw_id}" } }
+            remove_file_if_exists(old_path)
+            saved
+        }
+        .None => fail backlog_blood.types.StoreError { message: "Task not found: ${raw_id}" },
+    }
+}
+
+pub fn ProjectStore.promote_draft(s: ProjectStore, raw_id: str) -> backlog_blood.types.Task needs { std.sys.Fs, std.sys.Clock } fails { backlog_blood.types.StoreError } {
+    let drafts = s.load_drafts()
+    for d in move drafts {
+        if ids_match(d.id, raw_id, "draft") {
+            let old_path = d.file_path.clone()
+            let tid = s.next_task_id()
+            d.id = tid
+            d.status = s.config.default_status.clone()
+            d.source = .Local
+            d.file_path = std.path.join(s.tasks_dir(), task_filename(d.id, d.title))
+            d.updated_date = .Some(current_timestamp_utc())
+            let saved = try { s.save_task(move d)? } catch { _ => fail backlog_blood.types.StoreError { message: "Failed to promote draft ${raw_id}" } }
+            remove_file_if_exists(old_path)
+            return saved
+        }
+    }
+    fail backlog_blood.types.StoreError { message: "Draft not found: ${raw_id}" }
+}
+
+pub fn ProjectStore.find_draft(s: ProjectStore, raw_id: str) -> Option<backlog_blood.types.Task> needs { std.sys.Fs } {
+    for d in move s.load_drafts() {
+        if ids_match(d.id, raw_id, "draft") {
+            return .Some(d)
+        }
+    }
+    .None
+}
+
+pub fn ProjectStore.find_doc(s: ProjectStore, raw_id: str) -> Option<backlog_blood.types.Document> needs { std.sys.Fs } {
+    for d in move s.load_docs() {
+        if ids_match(d.id, raw_id, "doc") || d.file_path.ends_with(raw_id) {
+            return .Some(d)
+        }
+    }
+    .None
+}
+
+pub fn ProjectStore.save_doc(s: ProjectStore, move d: backlog_blood.types.Document) -> backlog_blood.types.Document needs { std.sys.Fs } fails { std.sys.IoError } {
+    let target = if d.file_path.len() > 0 {
+        d.file_path.clone()
+    } else if d.path is .Some(sub) && sub.trim().len() > 0 && !sub.contains("..") && !sub.starts_with("/") {
+        let dir = std.path.join(s.docs_dir(), sub.trim())
+        std.sys.Fs.make_dir_all(dir)?
+        std.path.join(dir, task_filename(d.id, d.title))
+    } else {
+        std.path.join(s.docs_dir(), task_filename(d.id, d.title))
+    }
+    let txt = backlog_blood.markdown.serialize_document(d)
+    atomic_write_text(target, txt)?
+    d.file_path = target
+    d
+}
+
+pub fn ProjectStore.find_decision(s: ProjectStore, raw_id: str) -> Option<backlog_blood.types.Decision> needs { std.sys.Fs } {
+    for d in move s.load_decisions() {
+        if ids_match(d.id, raw_id, "decision") {
+            return .Some(d)
+        }
+    }
+    .None
+}
+
+pub fn ProjectStore.save_decision(s: ProjectStore, move d: backlog_blood.types.Decision) -> backlog_blood.types.Decision needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = if d.archived { s.archive_decisions_dir() } else { s.decisions_dir() }
+    let target = if d.file_path.len() > 0 { d.file_path.clone() } else { std.path.join(dir, task_filename(d.id, d.title)) }
+    let txt = backlog_blood.markdown.serialize_decision(d)
+    atomic_write_text(target, txt)?
+    d.file_path = target
+    d
+}
+
+pub fn ProjectStore.save_milestone(s: ProjectStore, move m: backlog_blood.types.Milestone) -> backlog_blood.types.Milestone needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = if m.archived { s.archive_milestones_dir() } else { s.milestones_dir() }
+    let target = if m.file_path.len() > 0 { m.file_path.clone() } else { std.path.join(dir, task_filename(m.id, m.title)) }
+    let txt = backlog_blood.markdown.serialize_milestone(m)
+    atomic_write_text(target, txt)?
+    m.file_path = target
+    m
+}
+
+pub fn ProjectStore.find_milestone(s: ProjectStore, raw_id: str) -> Option<backlog_blood.types.Milestone> needs { std.sys.Fs } {
+    for m in move s.load_milestones() {
+        if std.text.eq_ignore_ascii_case(m.id, raw_id) || std.text.eq_ignore_ascii_case(m.title, raw_id) {
+            return .Some(m)
+        }
+    }
+    .None
+}
+
+pub fn ProjectStore.delete_draft(s: ProjectStore, raw_id: str) -> str needs { std.sys.Fs } fails { backlog_blood.types.StoreError } {
+    match s.find_draft(raw_id) {
+        .Some(d) => { let id = d.id.clone(); remove_file_if_exists(d.file_path); id }
+        .None => fail backlog_blood.types.StoreError { message: "Draft not found: ${raw_id}" },
+    }
+}
+
+pub fn ProjectStore.delete_doc(s: ProjectStore, raw_id: str) -> str needs { std.sys.Fs } fails { backlog_blood.types.StoreError } {
+    match s.find_doc(raw_id) {
+        .Some(d) => { let id = d.id.clone(); remove_file_if_exists(d.file_path); id }
+        .None => fail backlog_blood.types.StoreError { message: "Document not found: ${raw_id}" },
+    }
+}
+
+pub fn ProjectStore.archive_decision(s: ProjectStore, raw_id: str) -> backlog_blood.types.Decision needs { std.sys.Fs, std.sys.Clock } fails { backlog_blood.types.StoreError } {
+    match move s.find_decision(raw_id) {
+        .Some(d) => {
+            if d.archived { return d }
+            let old = d.file_path.clone()
+            d.archived = true
+            d.file_path = std.path.join(s.archive_decisions_dir(), task_filename(d.id, d.title))
+            d.updated_date = .Some(current_date_utc())
+            let saved = try { s.save_decision(move d)? } catch { _ => fail backlog_blood.types.StoreError { message: "Failed to archive decision" } }
+            if old != saved.file_path { remove_file_if_exists(old) }
+            saved
+        }
+        .None => fail backlog_blood.types.StoreError { message: "Decision not found: ${raw_id}" },
+    }
+}
+
+pub fn ProjectStore.restore_decision(s: ProjectStore, raw_id: str) -> backlog_blood.types.Decision needs { std.sys.Fs, std.sys.Clock } fails { backlog_blood.types.StoreError } {
+    let adir = s.archive_decisions_dir()
+    if !fs_exists(adir) { fail backlog_blood.types.StoreError { message: "Decision not found: ${raw_id}" } }
+    let entries = try { std.sys.Fs.list(adir)? } catch { _ => [] }
+    for e in entries {
+        if !is_markdown_item(e.name) { continue }
+        let full = std.path.join(adir, e.name)
+        let txt = try { std.sys.Fs.read_text(full)? } catch { _ => continue }
+        let d = backlog_blood.markdown.parse_decision(txt)
+        if ids_match(d.id, raw_id, "decision") {
+            d.archived = false
+            d.file_path = std.path.join(s.decisions_dir(), task_filename(d.id, d.title))
+            d.updated_date = .Some(current_date_utc())
+            let saved = try { s.save_decision(move d)? } catch { _ => fail backlog_blood.types.StoreError { message: "Failed to restore decision" } }
+            remove_file_if_exists(full)
+            return saved
+        }
+    }
+    fail backlog_blood.types.StoreError { message: "Archived decision not found: ${raw_id}" }
+}
+
+pub fn ProjectStore.delete_decision(s: ProjectStore, raw_id: str) -> str needs { std.sys.Fs } fails { backlog_blood.types.StoreError } {
+    match s.find_decision(raw_id) {
+        .Some(d) => { let id = d.id.clone(); remove_file_if_exists(d.file_path); id }
+        .None => fail backlog_blood.types.StoreError { message: "Decision not found: ${raw_id}" },
+    }
+}
+
+pub fn ProjectStore.remove_milestone_with_handling(
+    s: ProjectStore,
+    raw_id: str,
+    task_handling: str,
+    reassign_to: Option<str>,
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { backlog_blood.types.StoreError } {
+    match s.find_milestone(raw_id) {
+        .Some(m) => {
+            let id = m.id.clone()
+            let title = m.title.clone()
+            let mode = std.text.ascii_lower_str(task_handling.trim())
+            if mode == "clear" || mode == "reassign" {
+                let active = s.load_active_tasks()
+                for t in move active {
+                    if t.milestone is .Some(tm) {
+                        if std.text.eq_ignore_ascii_case(tm, id) || std.text.eq_ignore_ascii_case(tm, title) {
+                            t.milestone = if mode == "reassign" { reassign_to.clone() } else { .None }
+                            t.updated_date = .Some(current_timestamp_utc())
+                            let _ = try { s.save_task(move t)? } catch { _ => continue }
+                        }
+                    }
+                }
+            }
+            remove_file_if_exists(m.file_path)
+            id
+        }
+        .None => fail backlog_blood.types.StoreError { message: "Milestone not found: ${raw_id}" },
+    }
+}
+
+pub fn ProjectStore.remove_milestone(s: ProjectStore, raw_id: str) -> str needs { std.sys.Fs } fails { backlog_blood.types.StoreError } {
+    match s.find_milestone(raw_id) {
+        .Some(m) => { let id = m.id.clone(); remove_file_if_exists(m.file_path); id }
+        .None => fail backlog_blood.types.StoreError { message: "Milestone not found: ${raw_id}" },
+    }
+}
+
+pub fn ProjectStore.rename_milestone(
+    s: ProjectStore,
+    raw_id: str,
+    new_title: str,
+    update_tasks: bool,
+    due_date: Option<str>,
+) -> backlog_blood.types.Milestone needs { std.sys.Fs, std.sys.Clock } fails { backlog_blood.types.StoreError } {
+    match move s.find_milestone(raw_id) {
+        .Some(m) => {
+            let old_id = m.id.clone()
+            let old_title = m.title.clone()
+            let old_path = m.file_path.clone()
+            m.title = new_title.clone()
+            if due_date is .Some(dd) {
+                m.due_date = if dd.trim().len() > 0 { .Some(dd.trim()) } else { .None }
+            }
+            m.file_path = std.path.join(s.milestones_dir(), task_filename(m.id, m.title))
+            let saved = try { s.save_milestone(move m)? } catch { _ => fail backlog_blood.types.StoreError { message: "Failed to rename milestone" } }
+            if old_path != saved.file_path { remove_file_if_exists(old_path) }
+            if update_tasks {
+                let active = s.load_active_tasks()
+                for t in move active {
+                    if t.milestone is .Some(tm) {
+                        if std.text.eq_ignore_ascii_case(tm, old_id) || std.text.eq_ignore_ascii_case(tm, old_title) {
+                            t.milestone = .Some(new_title.clone())
+                            t.updated_date = .Some(current_timestamp_utc())
+                            let _ = try { s.save_task(move t)? } catch { _ => continue }
+                        }
+                    }
+                }
+            }
+            saved
+        }
+        .None => fail backlog_blood.types.StoreError { message: "Milestone not found: ${raw_id}" },
+    }
+}
+
+pub fn ProjectStore.archive_draft(s: ProjectStore, raw_id: str) -> backlog_blood.types.Task needs { std.sys.Fs, std.sys.Clock } fails { backlog_blood.types.StoreError } {
+    match move s.find_draft(raw_id) {
+        .Some(d) => {
+            let old = d.file_path.clone()
+            d.source = .Archived
+            d.file_path = std.path.join(s.archive_drafts_dir(), task_filename(d.id, d.title))
+            d.updated_date = .Some(current_timestamp_utc())
+            let saved = try { s.save_draft(move d)? } catch { _ => fail backlog_blood.types.StoreError { message: "Failed to archive draft" } }
+            if old != saved.file_path { remove_file_if_exists(old) }
+            saved
+        }
+        .None => fail backlog_blood.types.StoreError { message: "Draft not found: ${raw_id}" },
+    }
+}
+
+pub fn ProjectStore.restore_draft(s: ProjectStore, raw_id: str) -> backlog_blood.types.Task needs { std.sys.Fs, std.sys.Clock } fails { backlog_blood.types.StoreError } {
+    let adir = s.archive_drafts_dir()
+    if !fs_exists(adir) { fail backlog_blood.types.StoreError { message: "Archived draft not found: ${raw_id}" } }
+    let entries = try { std.sys.Fs.list(adir)? } catch { _ => [] }
+    for e in entries {
+        if !is_markdown_item(e.name) { continue }
+        let full = std.path.join(adir, e.name)
+        let txt = try { std.sys.Fs.read_text(full)? } catch { _ => continue }
+        let d = backlog_blood.markdown.parse_task(txt)
+        if ids_match(d.id, raw_id, "draft") {
+            d.source = .Local
+            d.file_path = std.path.join(s.drafts_dir(), task_filename(d.id, d.title))
+            d.updated_date = .Some(current_timestamp_utc())
+            let saved = try { s.save_draft(move d)? } catch { _ => fail backlog_blood.types.StoreError { message: "Failed to restore draft" } }
+            remove_file_if_exists(full)
+            return saved
+        }
+    }
+    fail backlog_blood.types.StoreError { message: "Archived draft not found: ${raw_id}" }
+}
+
+pub fn ProjectStore.archive_doc(s: ProjectStore, raw_id: str) -> backlog_blood.types.Document needs { std.sys.Fs, std.sys.Clock } fails { backlog_blood.types.StoreError } {
+    match move s.find_doc(raw_id) {
+        .Some(d) => {
+            let old = d.file_path.clone()
+            d.file_path = std.path.join(s.archive_docs_dir(), task_filename(d.id, d.title))
+            d.updated_date = .Some(current_date_utc())
+            let saved = try { s.save_doc(move d)? } catch { _ => fail backlog_blood.types.StoreError { message: "Failed to archive document" } }
+            if old != saved.file_path { remove_file_if_exists(old) }
+            saved
+        }
+        .None => fail backlog_blood.types.StoreError { message: "Document not found: ${raw_id}" },
+    }
+}
+
+pub fn ProjectStore.restore_doc(s: ProjectStore, raw_id: str) -> backlog_blood.types.Document needs { std.sys.Fs, std.sys.Clock } fails { backlog_blood.types.StoreError } {
+    let adir = s.archive_docs_dir()
+    if !fs_exists(adir) { fail backlog_blood.types.StoreError { message: "Archived document not found: ${raw_id}" } }
+    let entries = try { std.sys.Fs.list(adir)? } catch { _ => [] }
+    for e in entries {
+        if !is_markdown_item(e.name) { continue }
+        let full = std.path.join(adir, e.name)
+        let txt = try { std.sys.Fs.read_text(full)? } catch { _ => continue }
+        let d = backlog_blood.markdown.parse_document(txt, e.name)
+        if ids_match(d.id, raw_id, "doc") {
+            d.file_path = std.path.join(s.docs_dir(), task_filename(d.id, d.title))
+            d.updated_date = .Some(current_date_utc())
+            let saved = try { s.save_doc(move d)? } catch { _ => fail backlog_blood.types.StoreError { message: "Failed to restore document" } }
+            remove_file_if_exists(full)
+            return saved
+        }
+    }
+    fail backlog_blood.types.StoreError { message: "Archived document not found: ${raw_id}" }
+}
+
+pub fn ProjectStore.list_archived_milestones(s: ProjectStore) -> Vec<backlog_blood.types.Milestone> needs { std.sys.Fs } {
+    let out: Vec<backlog_blood.types.Milestone> = []
+    for m in move s.load_milestones() {
+        if m.archived { out.push(m) }
+    }
+    out
+}
+
+pub fn ProjectStore.promote_decision_to_workspace(
+    s: ProjectStore,
+    ws_root: str,
+    raw_id: str,
+    source_project: str,
+) -> backlog_blood.types.Decision needs { std.sys.Fs, std.sys.Clock } fails { backlog_blood.types.StoreError } {
+    let dec = match move s.find_decision(raw_id) {
+        .Some(d) => d,
+        .None => fail backlog_blood.types.StoreError { message: "Decision not found: ${raw_id}" },
+    }
+    let ws_dec_dir = std.path.join(std.path.join(ws_root, "backlog"), "decisions")
+    let _ = try { std.sys.Fs.make_dir_all(ws_dec_dir)? } catch { _ => fail backlog_blood.types.StoreError { message: "Failed to create workspace decisions directory" } }
+    let target = std.path.join(ws_dec_dir, task_filename(dec.id, dec.title))
+    dec.context = "Source project: ${source_project}\n\n${dec.context}"
+    dec.file_path = target.clone()
+    dec.updated_date = .Some(current_date_utc())
+    let txt = backlog_blood.markdown.serialize_decision(dec)
+    try { atomic_write_text(target, txt)? } catch { _ => fail backlog_blood.types.StoreError { message: "Failed to write promoted workspace decision" } }
+    dec
+}
+
+pub fn ProjectStore.archive_milestone(s: ProjectStore, raw_id: str) -> backlog_blood.types.Milestone needs { std.sys.Fs } fails { backlog_blood.types.StoreError } {
+    match move s.find_milestone(raw_id) {
+        .Some(m) => {
+            if m.archived { return m }
+            let old = m.file_path.clone()
+            m.archived = true
+            m.file_path = std.path.join(s.archive_milestones_dir(), task_filename(m.id, m.title))
+            let saved = try { s.save_milestone(move m)? } catch { _ => fail backlog_blood.types.StoreError { message: "Failed to archive milestone" } }
+            if old != saved.file_path { remove_file_if_exists(old) }
+            saved
+        }
+        .None => fail backlog_blood.types.StoreError { message: "Milestone not found: ${raw_id}" },
+    }
+}
+
+pub fn load_workspace(manifest_path: str) -> backlog_blood.types.WorkspaceConfig needs { std.sys.Fs } fails { backlog_blood.types.StoreError } {
+    let txt = try { std.sys.Fs.read_text(manifest_path)? } catch { _ => fail backlog_blood.types.StoreError { message: "Workspace file not found: ${manifest_path}" } }
+    let entries = backlog_blood.yaml_fm.parse_yaml_kv(backlog_blood.yaml_fm.strip_bom(txt))
+    let name = backlog_blood.yaml_fm.kv_get_scalar(entries.view_of(), "name") ?? "Workspace"
+    let projects: Vec<backlog_blood.types.WorkspaceProject> = []
+    let lines = txt.lines()
+    let cur_key = ""
+    let cur_path = ""
+    let cur_name: Option<str> = .None
+    for l in lines {
+        let t = backlog_blood.yaml_fm.trim_ascii(backlog_blood.yaml_fm.trim_cr(l[0..l.len()]))
+        if t.starts_with("- key:") || t.starts_with("key:") {
+            if cur_key.len() > 0 && cur_path.len() > 0 {
+                projects.push(backlog_blood.types.WorkspaceProject { key: cur_key.clone(), path: cur_path.clone(), name: cur_name.clone() })
+            }
+            let colon = match try { t.find(":")? } { .Ok(c) => c, .Err(_) => 0 }
+            cur_key = backlog_blood.yaml_fm.unquote_scalar(t[colon + 1..t.len()])
+            cur_path = ""
+            cur_name = .None
+        } else if t.starts_with("path:") {
+            cur_path = backlog_blood.yaml_fm.unquote_scalar(t[5..t.len()])
+        } else if t.starts_with("name:") && cur_key.len() > 0 {
+            cur_name = .Some(backlog_blood.yaml_fm.unquote_scalar(t[5..t.len()]))
+        }
+    }
+    if cur_key.len() > 0 && cur_path.len() > 0 {
+        projects.push(backlog_blood.types.WorkspaceProject { key: cur_key, path: cur_path, name: cur_name })
+    }
+    backlog_blood.types.WorkspaceConfig {
+        name: name,
+        projects: projects,
+        file_path: manifest_path.clone(),
+    }
+}

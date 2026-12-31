@@ -1,0 +1,192 @@
+namespace backlog_blood.git_ops
+
+// Native zero-subprocess Git reader built on Blood's `git` package for
+// cross-branch task loading, plus `git` CLI fallback for auto-commit writes.
+
+pub struct BranchTaskLoadResult {
+    tasks: Vec<backlog_blood.types.Task> = []
+    branches_checked: u64 = 0
+    branch_tasks_loaded: u64 = 0
+}
+
+priv fn now_unix_seconds() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1000000000
+}
+
+priv fn short_branch_name(full_ref: str) -> str {
+    if full_ref.starts_with("refs/heads/") {
+        full_ref[11..full_ref.len()].clone()
+    } else if full_ref.starts_with("refs/remotes/") {
+        full_ref[13..full_ref.len()].clone()
+    } else {
+        full_ref.clone()
+    }
+}
+
+priv fn is_remote_head_ref(full_ref: str) -> bool {
+    full_ref.ends_with("/HEAD")
+}
+
+priv fn is_markdown_task_file(name: str) -> bool {
+    if !name.ends_with(".md") { return false }
+    let low = std.text.ascii_lower_str(name)
+    low != "readme.md" && low != ".gitkeep"
+}
+
+pub fn load_cross_branch_tasks(
+    store: backlog_blood.store.ProjectStore,
+    local_tasks: [backlog_blood.types.Task],
+    include_remote: bool,
+    days_ago: u64,
+) -> BranchTaskLoadResult needs { std.sys.Fs, std.sys.Clock } {
+    let result: Vec<backlog_blood.types.Task> = []
+    let seen_ids: Map<str, u64> = Map.new()
+
+    for t in local_tasks {
+        seen_ids.insert(std.text.ascii_lower_str(t.id), result.len())
+        result.push(t.clone())
+    }
+
+    let repo = try { git.open(store.root_dir)? } catch {
+        _ => return BranchTaskLoadResult { tasks: result, branches_checked: 0, branch_tasks_loaded: 0 }
+    }
+    let obj_store = try { git.object.Store.open(repo)? } catch {
+        _ => return BranchTaskLoadResult { tasks: result, branches_checked: 0, branch_tasks_loaded: 0 }
+    }
+    let current = try { git.refs.head_branch(repo)? } catch { _ => .None }
+    let current_name = current ?? ""
+
+    let refs: Vec<git.refs.Ref> = []
+    let local_refs = try { git.refs.list_refs(repo, "refs/heads/")? } catch { _ => [] }
+    for r in move local_refs { refs.push(r) }
+    if include_remote {
+        let remote_refs = try { git.refs.list_refs(repo, "refs/remotes/")? } catch { _ => [] }
+        for r in move remote_refs { refs.push(r) }
+    }
+
+    let cutoff: i64 = if days_ago > 0 {
+        let now_s = now_unix_seconds()
+        if now_s > 0 { now_s - (days_ago * 86400).to_i64() } else { 0 }
+    } else { 0 }
+
+    let bdir_rel = std.path.relative(store.root_dir, store.backlog_dir)
+    let base_rel = if bdir_rel.len() > 0 && bdir_rel != "." { bdir_rel } else { "" }
+    let subdirs: [(str, bool); 4] = [
+        ("tasks", false),
+        ("drafts", false),
+        ("completed", true),
+        ("archive/tasks", true),
+    ]
+
+    let best_ts: Map<str, i64> = Map.new()
+    let branches_checked: u64 = 0
+    let branch_tasks_loaded: u64 = 0
+
+    for r in refs {
+        if is_remote_head_ref(r.name) { continue }
+        let bname = short_branch_name(r.name)
+        if bname == current_name { continue }
+        let is_remote = r.name.starts_with("refs/remotes/")
+
+        let oid = match r.target {
+            .Direct(o) => o,
+            .Symbolic(_) => continue,
+        }
+        let commit_pair = try { obj_store.peel_to_commit(oid)? } catch { _ => continue }
+        let commit = commit_pair.1
+        let cts = commit.committer.timestamp
+        if cutoff > 0 && cts < cutoff {
+            continue
+        }
+        branches_checked = branches_checked + 1
+
+        for sd in subdirs {
+            let rel = if base_rel.len() > 0 { "${base_rel}/${sd.0}" } else { sd.0.clone() }
+            let dir_entry = try { obj_store.read_tree_path(commit.tree, rel)? } catch { _ => continue }
+            if !dir_entry.is_dir() { continue }
+            let tree = try { obj_store.read_tree(dir_entry.oid)? } catch { _ => continue }
+
+            for entry in tree.entries {
+                if !entry.is_file() || !is_markdown_task_file(entry.name) { continue }
+                let blob = try { obj_store.read_blob(entry.oid)? } catch { _ => continue }
+                let text = try { std.text.from_utf8(blob)? } catch { _ => continue }
+                let t = backlog_blood.markdown.parse_task(text)
+                if t.id.len() == 0 { continue }
+                let key = std.text.ascii_lower_str(t.id)
+                if seen_ids.contains(key) {
+                    // Replace only if another non-local branch has a newer commit timestamp
+                    let prev_ts = best_ts.lookup(key) ?? 0i64
+                    let existing_idx = seen_ids.lookup(key) ?? 0u64
+                    let existing_local = existing_idx < local_tasks.len()
+                    if existing_local || cts <= prev_ts {
+                        continue
+                    }
+                    t.source = if sd.1 { .Archived } else if is_remote { .Remote } else { .LocalBranch }
+                    t.branch = .Some(bname.clone())
+                    t.file_path = "${bname}:${rel}/${entry.name}"
+                    result[existing_idx] = t
+                    best_ts.insert(key, cts)
+                    continue
+                }
+
+                t.source = if sd.1 { .Archived } else if is_remote { .Remote } else { .LocalBranch }
+                t.branch = .Some(bname.clone())
+                t.file_path = "${bname}:${rel}/${entry.name}"
+                seen_ids.insert(key.clone(), result.len())
+                best_ts.insert(key, cts)
+                result.push(t)
+                branch_tasks_loaded = branch_tasks_loaded + 1
+            }
+        }
+    }
+
+    BranchTaskLoadResult {
+        tasks: result,
+        branches_checked: branches_checked,
+        branch_tasks_loaded: branch_tasks_loaded,
+    }
+}
+
+pub fn load_effective_tasks(
+    store: backlog_blood.store.ProjectStore,
+    check_branches: bool,
+) -> Vec<backlog_blood.types.Task> needs { std.sys.Fs, std.sys.Clock } {
+    let local = store.load_active_tasks()
+    if !check_branches {
+        return local
+    }
+    load_cross_branch_tasks(store, local.view_of(), store.config.remote_operations, store.config.active_branch_days).tasks
+}
+
+pub fn current_branch(root_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let repo = try { git.open(root_dir)? } catch { _ => return .None }
+    try { git.refs.head_branch(repo)? } catch { _ => .None }
+}
+
+pub fn auto_commit(root_dir: str, rel_path: str, message: str, bypass_hooks: bool) -> bool needs { std.sys.Process } {
+    try {
+        let add_cmd = std.sys.Command {
+            program: "git",
+            args: ["add", rel_path.clone()],
+            cwd: root_dir.clone(),
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: 0,
+        }
+        let _ = std.sys.Process.run(add_cmd)?
+        let cargs: Vec<str> = ["commit", "-m", message.clone()]
+        if bypass_hooks {
+            cargs.push("--no-verify")
+        }
+        let commit_cmd = std.sys.Command {
+            program: "git",
+            args: cargs,
+            cwd: root_dir.clone(),
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: 0,
+        }
+        let _ = std.sys.Process.run(commit_cmd)?
+        true
+    } catch { _ => false }
+}

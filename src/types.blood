@@ -1,0 +1,278 @@
+namespace backlog_blood.types
+
+@derive(Copy, Eq, Show)
+pub enum TaskSource {
+    Local,
+    Archived,
+    LocalBranch,
+    Remote,
+}
+
+@derive(Copy, Eq, Show)
+pub enum EntityType {
+    Task,
+    Draft,
+    Document,
+    Decision,
+}
+
+@derive(Eq, Show)
+pub struct AcceptanceCriterion {
+    index: u64 = 1
+    text: str = ""
+    checked: bool = false
+}
+
+@derive(Eq, Show)
+pub struct TaskComment {
+    index: u64 = 1
+    body: str = ""
+    created_date: str = ""
+    author: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct TaskQuestionMessage {
+    body: str = ""
+    created_date: str = ""
+    author: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct TaskQuestion {
+    index: u64 = 1
+    body: str = ""
+    created_date: str = ""
+    author: Option<str> = .None
+    answer: Option<TaskQuestionMessage> = .None
+    promotion_id: Option<str> = .None
+    decision_id: Option<str> = .None
+    pending_decision_id: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct KvEntry {
+    key: str = ""
+    raw_lines: str = ""
+}
+
+pub struct Task {
+    id: str = ""
+    title: str = ""
+    status: str = ""
+    assignee: Vec<str> = []
+    reporter: Option<str> = .None
+    created_date: str = ""
+    updated_date: Option<str> = .None
+    due_date: Option<str> = .None
+    labels: Vec<str> = []
+    milestone: Option<str> = .None
+    dependencies: Vec<str> = []
+    references: Vec<str> = []
+    documentation: Vec<str> = []
+    modified_files: Vec<str> = []
+    raw_content: str = ""
+    description: str = ""
+    implementation_plan: Option<str> = .None
+    implementation_notes: Option<str> = .None
+    final_summary: Option<str> = .None
+    acceptance_criteria: Vec<AcceptanceCriterion> = []
+    definition_of_done: Vec<AcceptanceCriterion> = []
+    comments: Vec<TaskComment> = []
+    questions: Vec<TaskQuestion> = []
+    parent_task_id: Option<str> = .None
+    parent_task_title: Option<str> = .None
+    subtasks: Vec<str> = []
+    priority: Option<str> = .None
+    task_type: Option<str> = .None
+    project: Option<str> = .None
+    branch: Option<str> = .None
+    ordinal: Option<i64> = .None
+    file_path: str = ""
+    revision: str = ""
+    source: TaskSource = .Local
+    on_status_change: Option<str> = .None
+    unknown_frontmatter: Vec<KvEntry> = []
+}
+
+pub fn Task.is_working_copy(t: Task) -> bool {
+    t.source is .Local | .Archived
+}
+
+pub fn Task.is_read_only(t: Task) -> bool {
+    !(t.source is .Local) || t.branch.is_some()
+}
+
+pub struct Document {
+    id: str = ""
+    title: str = ""
+    doc_type: str = "other"
+    created_date: str = ""
+    updated_date: Option<str> = .None
+    raw_content: str = ""
+    tags: Vec<str> = []
+    path: Option<str> = .None
+    file_path: str = ""
+}
+
+pub struct Decision {
+    id: str = ""
+    title: str = ""
+    date: str = ""
+    updated_date: Option<str> = .None
+    status: str = "proposed"
+    superseded_by: Option<str> = .None
+    source_question: Option<str> = .None
+    promotion_id: Option<str> = .None
+    context: str = ""
+    decision: str = ""
+    consequences: str = ""
+    alternatives: Option<str> = .None
+    raw_content: str = ""
+    file_path: str = ""
+    archived: bool = false
+}
+
+pub struct Milestone {
+    id: str = ""
+    title: str = ""
+    due_date: Option<str> = .None
+    description: str = ""
+    raw_content: str = ""
+    file_path: str = ""
+    archived: bool = false
+}
+
+pub struct BacklogConfig {
+    project_name: str = "Project"
+    default_assignee: Vec<str> = []
+    default_reporter: Option<str> = .None
+    default_status: str = "To Do"
+    statuses: Vec<str> = ["To Do", "In Progress", "Done"]
+    decision_statuses: Vec<str> = ["proposed", "accepted", "rejected", "superseded"]
+    labels: Vec<str> = []
+    types: Vec<str> = ["bug", "feature", "enhancement", "task", "chore", "docs", "spike"]
+    priorities: Vec<str> = ["High", "Medium", "Low"]
+    projects: Vec<str> = []
+    definition_of_done: Vec<str> = []
+    date_format: str = "yyyy-mm-dd hh:mm"
+    max_column_width: u64 = 20
+    default_editor: Option<str> = .None
+    auto_open_browser: bool = true
+    hide_empty_columns: Option<bool> = .None
+    board_rows: Vec<Vec<str>> = []
+    default_port: u64 = 6420
+    browser_hostname: str = "127.0.0.1"
+    remote_operations: bool = true
+    auto_commit: bool = false
+    filesystem_only: bool = false
+    zero_padded_ids: Option<u64> = .None
+    bypass_git_hooks: bool = false
+    check_active_branches: bool = true
+    active_branch_days: u64 = 30
+    on_status_change: Option<str> = .None
+    task_prefix: str = "task"
+    backlog_directory: str = "backlog"
+}
+
+pub fn default_config(project_name: str) -> BacklogConfig {
+    BacklogConfig {
+        project_name: project_name.clone(),
+        statuses: ["To Do", "In Progress", "Done"],
+        decision_statuses: ["proposed", "accepted", "rejected", "superseded"],
+        types: ["bug", "feature", "enhancement", "task", "chore", "docs", "spike"],
+        priorities: ["High", "Medium", "Low"],
+        ..BacklogConfig {}
+    }
+}
+
+pub struct WorkspaceProject {
+    key: str = ""
+    path: str = ""
+    name: Option<str> = .None
+}
+
+pub struct WorkspaceConfig {
+    name: str = ""
+    projects: Vec<WorkspaceProject> = []
+    file_path: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum SearchKind {
+    Task,
+    Draft,
+    Document,
+    Decision,
+}
+
+pub struct SearchResult {
+    kind: SearchKind = .Task
+    id: str = ""
+    title: str = ""
+    status: str = ""
+    priority: Option<str> = .None
+    labels: Vec<str> = []
+    score: f64 = 0.0
+    file_path: str = ""
+    source: TaskSource = .Local
+}
+
+pub struct StatusCount {
+    name: str = ""
+    count: u64 = 0
+}
+
+pub struct MilestoneBucket {
+    key: str = ""
+    label: str = ""
+    is_no_milestone: bool = false
+    is_completed: bool = false
+    total: u64 = 0
+    done_count: u64 = 0
+    progress: u64 = 0
+    status_counts: Vec<StatusCount> = []
+}
+
+pub struct ProjectStats {
+    total_tasks: u64 = 0
+    active_tasks: u64 = 0
+    completed_tasks: u64 = 0
+    archived_tasks: u64 = 0
+    draft_count: u64 = 0
+    doc_count: u64 = 0
+    decision_count: u64 = 0
+    milestone_count: u64 = 0
+    completion_rate: u64 = 0
+    status_counts: Vec<StatusCount> = []
+    priority_counts: Vec<StatusCount> = []
+    label_counts: Vec<StatusCount> = []
+    blocked_tasks: u64 = 0
+    overdue_tasks: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum IssueSeverity {
+    Error,
+    Warning,
+}
+
+pub struct DoctorIssue {
+    severity: IssueSeverity = .Warning
+    code: str = ""
+    message: str = ""
+    entity_id: str = ""
+    file_path: str = ""
+}
+
+pub struct DoctorReport {
+    issues: Vec<DoctorIssue> = []
+    fixed_count: u64 = 0
+    checked_tasks: u64 = 0
+    checked_docs: u64 = 0
+    checked_decisions: u64 = 0
+}
+
+pub struct StoreError {
+    message: str = ""
+}

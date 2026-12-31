@@ -1,0 +1,66 @@
+namespace backlog_blood.web_server
+
+test "web API routing and static export" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("backlog_web_test_")?
+        defer { try { tmp.close()? } catch { _ => () } }
+        let root = tmp.path().clone()
+        let st = backlog_blood.store.init_project(root, "WebDemo", "backlog", "task", 6420, .None, false, 30, false, false, .None)?
+
+        let r_status = route_request(root, "GET", "/api/status", "")
+        assert r_status.status == 200
+        assert r_status.body.contains("ok")
+
+        let r_create = route_request(root, "POST", "/api/tasks", r#"{"title":"Ship Web UI","priority":"high"}"#)
+        assert r_create.status == 201
+        assert r_create.body.contains("TASK-1")
+
+        let r_list = route_request(root, "GET", "/api/tasks", "")
+        assert r_list.status == 200
+        assert r_list.body.contains("Ship Web UI")
+
+        let r_search = route_request(root, "GET", "/api/search?q=Web", "")
+        assert r_search.status == 200
+        assert r_search.body.contains("TASK-1")
+
+        let r_stats = route_request(root, "GET", "/api/statistics", "")
+        assert r_stats.status == 200
+        assert r_stats.body.contains("\"activeTasks\":1")
+
+        let r_html = route_request(root, "GET", "/", "")
+        assert r_html.status == 200
+        assert r_html.body.contains("WebDemo")
+
+        let exp_dir = std.path.join(root, "export_site")
+        export_static_site(st, exp_dir)?
+        assert backlog_blood.store.fs_exists(std.path.join(exp_dir, "index.html"))
+
+        // Verify new canonical routes & path-traversal rejection
+        assert route_request(root, "GET", "/api/statuses", "").status == 200
+        assert route_request(root, "GET", "/api/decision-statuses", "").status == 200
+        assert route_request(root, "GET", "/api/tasks/duplicates", "").status == 200
+        assert route_request(root, "GET", "/api/tasks/cleanup", "").status == 200
+        assert route_request(root, "GET", "/api/milestones/archived", "").status == 200
+        assert route_request(root, "GET", "/api/document-files", "").status == 200
+        assert route_request(root, "GET", "/api/task/1", "").status == 200
+        assert route_request(root, "GET", "/api/project-file?path=../../etc/passwd", "").status == 403
+        assert route_request(root, "POST", "/api/tasks/move", r#"{"taskId":"TASK-1","status":"Done"}"#).status == 200
+
+        // Verify HEAD routing, AC add/check/remove, labels/milestone, and integer Q&A index
+        assert route_request(root, "HEAD", "/", "").status == 200
+        let r_ac_add = route_request(root, "PUT", "/api/tasks/TASK-1", r#"{"addAc":"Works in Chrome","labels":["web","bug"],"milestone":"m-1"}"#)
+        assert r_ac_add.status == 200
+        assert r_ac_add.body.contains("Works in Chrome")
+        let r_ac_chk = route_request(root, "PUT", "/api/tasks/TASK-1", r#"{"checkAc":1}"#)
+        assert r_ac_chk.status == 200
+        assert r_ac_chk.body.contains("\"checked\":true")
+        let r_ask = route_request(root, "POST", "/api/tasks/TASK-1/ask", r#"{"question":"Use epoll?"}"#)
+        assert r_ask.status == 200
+        let r_ans = route_request(root, "POST", "/api/tasks/TASK-1/answer", r#"{"index":1,"answer":"Yes via Poll reactor"}"#)
+        assert r_ans.status == 200
+        assert r_ans.body.contains("Yes via Poll reactor")
+        let r_prom = route_request(root, "POST", "/api/tasks/TASK-1/promote-answer", r#"{"index":1}"#)
+        assert r_prom.status == 200
+        assert r_prom.body.contains("decision-")
+    }
+}

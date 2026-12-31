@@ -1,0 +1,77 @@
+namespace backlog_blood.guidelines
+
+// Embedded Backlog.md workflow instruction guides, managed agent-instruction
+// nudge blocks, and shell completion generators.
+
+pub fn list_guides() -> Vec<str> {
+    ["overview", "task-creation", "task-execution", "task-finalization", "init-required", "workspace"]
+}
+
+pub fn get_guide(name: str) -> Option<str> {
+    let low = std.text.ascii_lower_str(name.trim())
+    if low == "overview" {
+        .Some("# Backlog.md Workflow Overview\n\nUse Backlog.md to manage project tasks, drafts, documents, decisions, and milestones stored as Markdown files in `backlog/`.\n\nCommon commands:\n- `backlog task list --plain`\n- `backlog task view <id> --plain`\n- `backlog task create \"Title\" -d \"Description\" --ac \"Criterion\"`\n- `backlog task edit <id> -s \"In Progress\" -a @you`\n- `backlog task edit <id> --check-ac 1 --final-summary \"Summary\" -s Done`\n- `backlog search <query> --plain`\n- `backlog board export`\n- `backlog doctor`\n")
+    } else if low == "task-creation" {
+        .Some("# Task Creation Guide\n\nCreate focused, actionable tasks with clear descriptions and testable acceptance criteria.\n\nUse:\n  backlog task create \"Title\" -d \"Why and what\" --ac \"Testable criterion\" --priority high -l feature\n")
+    } else if low == "task-execution" {
+        .Some("# Task Execution Guide\n\n1. Read the task: `backlog task view <id> --plain`\n2. Claim it: `backlog task edit <id> -s \"In Progress\" -a @you`\n3. Implement and record plan/notes: `backlog task edit <id> --plan \"...\" --notes \"...\"`\n4. Check off criteria as verified: `backlog task edit <id> --check-ac 1`\n")
+    } else if low == "task-finalization" {
+        .Some("# Task Finalization Guide\n\n1. Verify all acceptance criteria and Definition of Done items.\n2. Record a concise summary: `backlog task edit <id> --final-summary \"...\" -s Done`\n3. Archive completed tasks when ready: `backlog task archive <id>`\n")
+    } else if low == "init-required" {
+        .Some("# Backlog.md Initialization Required\n\nNo `backlog/config.yml` was found in this repository.\nRun `backlog init` to initialize a Backlog.md project.\n")
+    } else if low == "workspace" {
+        .Some("# Backlog.md Workspace Guide\n\nUse `backlog-workspace.yml` to group multiple Backlog.md projects.\nCommands:\n- `backlog workspace list`\n- `backlog workspace browse`\n- `backlog workspace doc list`\n- `backlog workspace decision list`\n")
+    } else {
+        .None
+    }
+}
+
+pub fn managed_agent_nudge() -> str {
+    "<!-- BACKLOG.MD GUIDLINES START -->\n## Backlog.md\n\nUse the `backlog` CLI to inspect and manage tasks, drafts, docs, decisions, and milestones in `backlog/`.\nRun `backlog instructions` for workflow guides.\n<!-- BACKLOG.MD GUIDLINES END -->\n"
+}
+
+pub fn update_agent_file(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let start_mark = "<!-- BACKLOG.MD GUIDLINES START -->"
+    let end_mark = "<!-- BACKLOG.MD GUIDLINES END -->"
+    let block = managed_agent_nudge()
+    if !backlog_blood.store.fs_exists(path) {
+        backlog_blood.store.atomic_write_text(path, block)?
+        return "created"
+    }
+    let existing = try { std.sys.Fs.read_text(path)? } catch { _ => "" }
+    let s_pos = try { existing.find(start_mark)? }
+    let e_pos = try { existing.find(end_mark)? }
+    match (s_pos, e_pos) {
+        (.Ok(si), .Ok(ei)) => {
+            if ei >= si {
+                let after_start = ei + end_mark.len()
+                let tail = if after_start < existing.len() { existing[after_start..existing.len()].clone() } else { "" }
+                let head = existing[0..si].clone()
+                let updated = "${head}${block}${tail.trim_start()}"
+                if updated == existing { return "unchanged" }
+                backlog_blood.store.atomic_write_text(path, updated)?
+                return "updated"
+            }
+        }
+        _ => {}
+    }
+    let sep = if existing.len() > 0 && !existing.ends_with("\n") { "\n\n" } else { "\n" }
+    backlog_blood.store.atomic_write_text(path, "${existing}${sep}${block}")?
+    "updated"
+}
+
+pub fn completion_script(shell: str) -> str {
+    let low = std.text.ascii_lower_str(shell.trim())
+    if low == "zsh" {
+        "#compdef backlog\n_backlog() {\n  local -a subcmds\n  subcmds=(init task tasks draft board search overview doctor cleanup doc decision milestone milestones config agents instructions workspace completion mcp browser)\n  _describe 'command' subcmds\n}\ncompdef _backlog backlog\n"
+    } else if low == "fish" {
+        "complete -c backlog -f -a 'init task tasks draft board search overview doctor cleanup doc decision milestone milestones config agents instructions workspace completion mcp browser'\n"
+    } else {
+        r#"_backlog_completions() {
+  local cur="${COMP_WORDS[COMP_CWORD]}"
+  COMPREPLY=( $(compgen -W "init task tasks draft board search overview doctor cleanup doc decision milestone milestones config agents instructions workspace completion mcp browser" -- "$cur") )
+}
+complete -F _backlog_completions backlog
+"#
+    }
+}

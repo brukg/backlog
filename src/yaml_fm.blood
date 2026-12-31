@@ -1,0 +1,986 @@
+namespace backlog_blood.yaml_fm
+
+// Fast, Backlog.md-compatible YAML frontmatter & config parser/serializer.
+// Handles UTF-8 BOM, --- / ---yaml / ---yml headers, CRLF/LF, single/double quotes,
+// unquoted @assignee values, flow lists ([a, "b"]), block lists (  - item),
+// and preserves verbatim date strings and unknown frontmatter keys.
+
+pub struct FrontmatterResult {
+    entries: Vec<backlog_blood.types.KvEntry> = []
+    body: str = ""
+    has_frontmatter: bool = false
+    opening_line: str = "---"
+}
+
+pub fn strip_bom(s: str) -> view str from { s } {
+    if s.len() >= 3 && s.byte(0) == 0xEF && s.byte(1) == 0xBB && s.byte(2) == 0xBF {
+        s[3..s.len()]
+    } else {
+        s[0..s.len()]
+    }
+}
+
+pub fn trim_cr(s: view str) -> view str from { s } {
+    if s.len() > 0 && s.byte(s.len() - 1) == 13 {
+        s[0..s.len() - 1]
+    } else {
+        s
+    }
+}
+
+pub fn trim_ascii(s: view str) -> view str from { s } {
+    let start = loop (i: u64 = 0) {
+        if i >= s.len() { break i }
+        let b = s.byte(i)
+        if b == 32 || b == 9 || b == 13 { continue(i + 1) }
+        break i
+    }
+    let end = loop (j: u64 = s.len()) {
+        if j <= start { break j }
+        let b = s.byte(j - 1)
+        if b == 32 || b == 9 || b == 13 { continue(j - 1) }
+        break j
+    }
+    s[start..end]
+}
+
+pub fn leading_spaces(s: view str) -> u64 {
+    loop (i: u64 = 0) {
+        if i >= s.len() { break i }
+        let b = s.byte(i)
+        if b == 32 { continue(i + 1) }
+        if b == 9 { continue(i + 1) }
+        break i
+    }
+}
+
+pub fn unquote_scalar(raw: view str) -> str {
+    let s = trim_ascii(raw)
+    if s.len() == 0 { return "" }
+    let first = s.byte(0)
+    // YAML multiline block scalars: >, >-, >+, |, |-, |+
+    if (first == 62 || first == 124) && s.contains("\n") {
+        let is_folded = first == 62
+        let nl = match try { s.find("\n")? } { .Ok(i) => i, .Err(_) => s.len() }
+        let header = trim_ascii(s[0..nl])
+        if header == ">" || header == ">-" || header == ">+" || header == "|" || header == "|-" || header == "|+" {
+            let body = if nl + 1 < s.len() { s[nl + 1..s.len()].clone() } else { "" }
+            let blines = body.lines()
+            let min_indent: u64 = 1024
+            for bl in blines {
+                let bt = trim_cr(bl[0..bl.len()])
+                if trim_ascii(bt).len() > 0 {
+                    let sp = leading_spaces(bt)
+                    if sp < min_indent { min_indent = sp }
+                }
+            }
+            if min_indent == 1024 { min_indent = 0 }
+            let out = std.bytes.Bytes.with_capacity(body.len())
+            let prev_nonempty = false
+            for bl in blines {
+                let bt = trim_cr(bl[0..bl.len()])
+                if trim_ascii(bt).len() == 0 {
+                    if out.len() > 0 { out.push_byte(10) }
+                    prev_nonempty = false
+                    continue
+                }
+                let start = if bt.len() > min_indent { min_indent } else { 0 }
+                let piece = bt[start..bt.len()].clone()
+                if is_folded {
+                    if prev_nonempty && out.len() > 0 { out.push_byte(32) }
+                    out.push_str(piece.trim())
+                } else {
+                    if prev_nonempty && out.len() > 0 { out.push_byte(10) }
+                    out.push_str(piece)
+                }
+                prev_nonempty = true
+            }
+            let joined = try { out.to_str()? } catch { _ => "" }
+            return joined.trim()
+        }
+    }
+    // Strip trailing inline comment for unquoted values
+    let first = s.byte(0)
+    if first == 39 && s.len() >= 2 {
+        // Single-quoted YAML string: '' is escaped '
+        let end_q = loop (i: u64 = 1) {
+            if i >= s.len() { break s.len() }
+            if s.byte(i) == 39 {
+                if i + 1 < s.len() && s.byte(i + 1) == 39 {
+                    continue(i + 2)
+                }
+                break i
+            }
+            continue(i + 1)
+        }
+        let inner = s[1..end_q]
+        if !inner.contains("''") {
+            return inner
+        }
+        let out = std.bytes.Bytes.with_capacity(inner.len())
+        let pos: u64 = 0
+        while pos < inner.len() {
+            if inner.byte(pos) == 39 && pos + 1 < inner.len() && inner.byte(pos + 1) == 39 {
+                out.push_byte(39)
+                pos = pos + 2
+            } else {
+                out.push_byte(inner.byte(pos))
+                pos = pos + 1
+            }
+        }
+        return (try { out.to_str()? } catch { _ => inner })
+    }
+    if first == 34 && s.len() >= 2 {
+        // Double-quoted YAML string
+        let out = std.bytes.Bytes.with_capacity(s.len())
+        let pos: u64 = 1
+        while pos < s.len() {
+            let b = s.byte(pos)
+            if b == 92 && pos + 1 < s.len() {
+                let nb = s.byte(pos + 1)
+                if nb == 110 { out.push_byte(10); pos = pos + 2 }
+                else if nb == 114 { out.push_byte(13); pos = pos + 2 }
+                else if nb == 116 { out.push_byte(9); pos = pos + 2 }
+                else if nb == 34 { out.push_byte(34); pos = pos + 2 }
+                else if nb == 92 { out.push_byte(92); pos = pos + 2 }
+                else { out.push_byte(nb); pos = pos + 2 }
+            } else if b == 34 {
+                break
+            } else {
+                out.push_byte(b)
+                pos = pos + 1
+            }
+        }
+        return (try { out.to_str()? } catch { _ => s[1..s.len() - 1].clone() })
+    }
+    // Unquoted: strip trailing ` #comment`
+    let cut = loop (i: u64 = 0) {
+        if i >= s.len() { break s.len() }
+        if s.byte(i) == 35 && i > 0 && (s.byte(i - 1) == 32 || s.byte(i - 1) == 9) {
+            break i
+        }
+        continue(i + 1)
+    }
+    trim_ascii(s[0..cut]).to_owned()
+}
+
+pub fn parse_flow_list(raw: view str) -> Vec<str> {
+    let s = trim_ascii(raw)
+    if s.len() < 2 || s.byte(0) != 91 { return [] }
+    // Find matching closing bracket respecting quotes
+    let end_idx = loop (i: u64 = 1, in_sq: bool = false, in_dq: bool = false, esc: bool = false) {
+        if i >= s.len() { break s.len() }
+        let b = s.byte(i)
+        if esc { continue(i + 1, in_sq, in_dq, false) }
+        if in_dq {
+            if b == 92 { continue(i + 1, false, true, true) }
+            if b == 34 { continue(i + 1, false, false, false) }
+            continue(i + 1, false, true, false)
+        }
+        if in_sq {
+            if b == 39 { continue(i + 1, false, false, false) }
+            continue(i + 1, true, false, false)
+        }
+        if b == 34 { continue(i + 1, false, true, false) }
+        if b == 39 { continue(i + 1, true, false, false) }
+        if b == 93 { break i }
+        continue(i + 1, false, false, false)
+    }
+    let inner = trim_ascii(s[1..end_idx])
+    if inner.len() == 0 { return [] }
+    let items: Vec<str> = []
+    let start: u64 = 0
+    let in_sq = false
+    let in_dq = false
+    let esc = false
+    for i in 0..inner.len() {
+        let b = inner.byte(i)
+        if esc {
+            esc = false
+        } else if in_dq {
+            if b == 92 { esc = true }
+            else if b == 34 { in_dq = false }
+        } else if in_sq {
+            if b == 39 { in_sq = false }
+        } else if b == 34 {
+            in_dq = true
+        } else if b == 39 {
+            in_sq = true
+        } else if b == 44 {
+            let tok = unquote_scalar(inner[start..i])
+            if tok.len() > 0 { items.push(tok) }
+            start = i + 1
+        }
+    }
+    let last = unquote_scalar(inner[start..inner.len()])
+    if last.len() > 0 { items.push(last) }
+    items
+}
+
+pub fn needs_yaml_quotes(s: str) -> bool {
+    if s.len() == 0 { return true }
+    let first = s.byte(0)
+    // Special YAML leading chars: @ ` ! & * ? | > ' " % # [ { ] } - :
+    if first == 64 || first == 96 || first == 33 || first == 38 || first == 42 || first == 63
+        || first == 124 || first == 62 || first == 39 || first == 34 || first == 37 || first == 35
+        || first == 91 || first == 123 || first == 93 || first == 125 || first == 45 || first == 58 {
+        return true
+    }
+    if s.byte(s.len() - 1) == 32 || first == 32 { return true }
+    if s == "true" || s == "false" || s == "null" || s == "~" || s == "yes" || s == "no" {
+        return true
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 58 || b == 35 || b == 10 || b == 13 || b == 34 || b == 39 || b == 91 || b == 93 || b == 123 || b == 125 {
+            return true
+        }
+    }
+    false
+}
+
+pub fn yaml_quote_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 4)
+    out.push_byte(39)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 39 {
+            out.push_byte(39)
+            out.push_byte(39)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(39)
+    try { out.to_str()? } catch { _ => s.clone() }
+}
+
+pub fn yaml_double_quote(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 4)
+    out.push_byte(34)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 34 { out.push_byte(92); out.push_byte(34) }
+        else if b == 92 { out.push_byte(92); out.push_byte(92) }
+        else if b == 10 { out.push_byte(92); out.push_byte(110) }
+        else if b == 13 { out.push_byte(92); out.push_byte(114) }
+        else if b == 9 { out.push_byte(92); out.push_byte(116) }
+        else { out.push_byte(b) }
+    }
+    out.push_byte(34)
+    try { out.to_str()? } catch { _ => s.clone() }
+}
+
+pub fn format_yaml_scalar(s: str) -> str {
+    if needs_yaml_quotes(s) {
+        if s.contains("\n") || s.contains("\r") {
+            yaml_double_quote(s)
+        } else {
+            yaml_quote_str(s)
+        }
+    } else {
+        s.clone()
+    }
+}
+
+pub fn parse_bool_val(s: str, fallback: bool) -> bool {
+    let low = std.text.ascii_lower_str(s.trim())
+    if low == "true" || low == "yes" || low == "on" { true }
+    else if low == "false" || low == "no" || low == "off" { false }
+    else { fallback }
+}
+
+pub fn parse_u64_val(s: str, fallback: u64) -> u64 {
+    try { std.num.parse_u64(s.trim())? } catch { _ => fallback }
+}
+
+pub fn parse_i64_opt(s: str) -> Option<i64> {
+    let t = s.trim()
+    if t.len() == 0 { return .None }
+    try { .Some(std.num.parse_i64(t)?) } catch { _ => .None }
+}
+
+pub fn is_valid_opening(line: view str) -> bool {
+    let l = trim_cr(line)
+    if l.len() < 3 { return false }
+    if l.byte(0) != 45 || l.byte(1) != 45 || l.byte(2) != 45 { return false }
+    if l.len() == 3 { return true }
+    // Four or more dashes is a Markdown horizontal rule, not frontmatter
+    if l.byte(3) == 45 { return false }
+    let label = std.text.ascii_lower_str(trim_ascii(l[3..l.len()]).to_owned())
+    label.len() == 0 || label == "yaml" || label == "yml"
+}
+
+pub fn is_closing_delim(line: view str) -> bool {
+    let l = trim_ascii(trim_cr(line))
+    l == "---" || l == "..."
+}
+
+pub fn find_key_colon(line: view str) -> Option<u64> {
+    let len = line.len()
+    if len == 0 { return .None }
+    let first = line.byte(0)
+    if first == 34 || first == 39 {
+        let q = first
+        let i: u64 = 1
+        while i < len {
+            if line.byte(i) == 92 && q == 34 {
+                i = i + 2
+            } else if line.byte(i) == q {
+                let j = i + 1
+                while j < len && (line.byte(j) == 32 || line.byte(j) == 9) { j = j + 1 }
+                if j < len && line.byte(j) == 58 {
+                    return .Some(j)
+                }
+                return .None
+            } else {
+                i = i + 1
+            }
+        }
+        return .None
+    }
+    for i in 0..len {
+        let b = line.byte(i)
+        if b == 58 {
+            if i + 1 == len || line.byte(i + 1) == 32 || line.byte(i + 1) == 9 || line.byte(i + 1) == 13 {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+// Parse a YAML block of top-level key -> raw value text (preserving block list lines)
+pub fn parse_yaml_kv(yaml_text: view str) -> Vec<backlog_blood.types.KvEntry> {
+    let out: Vec<backlog_blood.types.KvEntry> = []
+    let lines = yaml_text.to_owned().lines()
+    let n = lines.len()
+    let i: u64 = 0
+    while i < n {
+        let line_v = trim_cr(lines[i][0..lines[i].len()])
+        let trimmed = trim_ascii(line_v)
+        if trimmed.len() == 0 || trimmed.byte(0) == 35 {
+            i = i + 1
+            continue
+        }
+        let indent = leading_spaces(line_v)
+        if indent == 0 {
+            match find_key_colon(trimmed) {
+                .Some(cpos) => {
+                    let raw_key = unquote_scalar(trimmed[0..cpos])
+                    let after: view str = if cpos + 1 < trimmed.len() { trim_ascii(trimmed[cpos + 1..trimmed.len()]) } else { ""[0..0] }
+                    let val_buf = std.bytes.Bytes.new()
+                    val_buf.push_str(after.to_owned())
+                    let j = i + 1
+                    while j < n {
+                        let next_v = trim_cr(lines[j][0..lines[j].len()])
+                        let next_t = trim_ascii(next_v)
+                        if next_t.len() == 0 {
+                            j = j + 1
+                            continue
+                        }
+                        if next_t.byte(0) == 35 && leading_spaces(next_v) == 0 {
+                            break
+                        }
+                        let next_indent = leading_spaces(next_v)
+                        if next_indent > 0 || next_t.byte(0) == 45 {
+                            // Ensure `- ` is a list item belonging to this key (not `---`)
+                            if next_indent == 0 && !(next_t.len() >= 2 && next_t.byte(0) == 45 && next_t.byte(1) == 32) {
+                                break
+                            }
+                            if val_buf.len() > 0 { val_buf.push_byte(10) }
+                            val_buf.push_str(next_v.to_owned())
+                            j = j + 1
+                        } else {
+                            break
+                        }
+                    }
+                    let val_str = try { val_buf.to_str()? } catch { _ => "" }
+                    out.push(backlog_blood.types.KvEntry { key: raw_key, raw_lines: val_str })
+                    i = j
+                    continue
+                }
+                .None => {}
+            }
+        }
+        i = i + 1
+    }
+    out
+}
+
+pub fn split_frontmatter(content: str) -> FrontmatterResult {
+    let s = strip_bom(content)
+    let len = s.len()
+    if len < 3 {
+        return FrontmatterResult { body: s.to_owned(), has_frontmatter: false }
+    }
+    // Find end of first line
+    let first_nl = loop (i: u64 = 0) {
+        if i >= len { break len }
+        if s.byte(i) == 10 { break i }
+        continue(i + 1)
+    }
+    let first_line = s[0..first_nl]
+    if !is_valid_opening(first_line) {
+        return FrontmatterResult { body: s.to_owned(), has_frontmatter: false }
+    }
+    if first_nl >= len {
+        return FrontmatterResult { body: s.to_owned(), has_frontmatter: false }
+    }
+    // Scan lines until closing ---
+    let pos = first_nl + 1
+    let fm_start = pos
+    let fm_end: Option<u64> = .None
+    let body_start: u64 = len
+    while pos <= len {
+        let nl = loop (k: u64 = pos) {
+            if k >= len { break len }
+            if s.byte(k) == 10 { break k }
+            continue(k + 1)
+        }
+        let line = s[pos..nl]
+        if is_closing_delim(line) {
+            fm_end = .Some(pos)
+            body_start = if nl < len { nl + 1 } else { len }
+            break
+        }
+        if nl >= len { break }
+        pos = nl + 1
+    }
+    match fm_end {
+        .Some(fe) => {
+            let fm_slice = s[fm_start..fe]
+            let body_slice = if body_start < len { s[body_start..len] } else { "" }
+            FrontmatterResult {
+                entries: parse_yaml_kv(fm_slice),
+                body: body_slice.trim(),
+                has_frontmatter: true,
+                opening_line: trim_cr(first_line).to_owned(),
+            }
+        }
+        .None => FrontmatterResult { body: s.to_owned(), has_frontmatter: false },
+    }
+}
+
+pub fn kv_get(entries: [backlog_blood.types.KvEntry], key: str) -> Option<view str> from { entries } {
+    for e in entries {
+        if e.key == key {
+            return .Some(e.raw_lines[0..e.raw_lines.len()])
+        }
+    }
+    .None
+}
+
+pub fn kv_get_scalar(entries: [backlog_blood.types.KvEntry], key: str) -> Option<str> {
+    match kv_get(entries, key) {
+        .Some(raw) => {
+            let t = trim_ascii(raw)
+            if t.len() == 0 || t == "null" || t == "~" {
+                .None
+            } else {
+                .Some(unquote_scalar(t))
+            }
+        }
+        .None => .None,
+    }
+}
+
+pub fn kv_get_list(entries: [backlog_blood.types.KvEntry], key: str) -> Vec<str> {
+    match kv_get(entries, key) {
+        .Some(raw) => parse_yaml_list(raw),
+        .None => [],
+    }
+}
+
+pub fn parse_yaml_list(raw: view str) -> Vec<str> {
+    let t = trim_ascii(raw)
+    if t.len() == 0 || t == "null" || t == "~" || t == "[]" { return [] }
+    if t.byte(0) == 91 {
+        return parse_flow_list(t)
+    }
+    let lines = raw.to_owned().lines()
+    let items: Vec<str> = []
+    for line in lines {
+        let lt = trim_ascii(trim_cr(line[0..line.len()]))
+        if lt.len() >= 2 && lt.byte(0) == 45 && (lt.byte(1) == 32 || lt.byte(1) == 9) {
+            let v = unquote_scalar(lt[2..lt.len()])
+            if v.len() > 0 { items.push(v) }
+        } else if lt == "-" {
+            // empty item
+        } else if items.len() == 0 && lt.len() > 0 && lt.byte(0) != 35 {
+            // single scalar coerced to 1-element list (like assignee: @alice)
+            items.push(unquote_scalar(lt))
+        }
+    }
+    items
+}
+
+pub fn push_yaml_field(mut out: std.bytes.Bytes, key: str, val: str) {
+    out.push_str(key)
+    out.push_str(": ")
+    out.push_str(format_yaml_scalar(val))
+    out.push_byte(10)
+}
+
+pub fn push_yaml_quoted_field(mut out: std.bytes.Bytes, key: str, val: str) {
+    out.push_str(key)
+    out.push_str(": ")
+    out.push_str(yaml_quote_str(val))
+    out.push_byte(10)
+}
+
+pub fn push_yaml_list_field(mut out: std.bytes.Bytes, key: str, items: [str], empty_inline: bool) {
+    if items.len() == 0 {
+        if empty_inline {
+            out.push_str(key)
+            out.push_str(": []\n")
+        }
+        return
+    }
+    out.push_str(key)
+    out.push_str(":\n")
+    for item in items {
+        out.push_str("  - ")
+        out.push_str(format_yaml_scalar(item))
+        out.push_byte(10)
+    }
+}
+
+pub fn push_yaml_flow_list(mut out: std.bytes.Bytes, key: str, items: [str]) {
+    out.push_str(key)
+    out.push_str(": [")
+    for i in 0..items.len() {
+        if i > 0 { out.push_str(", ") }
+        out.push_str(yaml_double_quote(items[i]))
+    }
+    out.push_str("]\n")
+}
+
+pub fn parse_board_rows_2d(raw: str) -> Option<Vec<Vec<str>>> {
+    let t = raw.trim()
+    if t.len() == 0 || t == "[]" { return .Some([]) }
+    if !t.starts_with("[") || !t.ends_with("]") { return .None }
+    let inner = t[1..t.len() - 1].trim()
+    if inner.len() == 0 { return .Some([]) }
+    let rows: Vec<Vec<str>> = []
+    let i: u64 = 0
+    while i < inner.len() {
+        // skip whitespace and commas
+        while i < inner.len() {
+            let b = inner.byte(i)
+            if b == 32 || b == 9 || b == 10 || b == 13 || b == 44 { i = i + 1 } else { break }
+        }
+        if i >= inner.len() { break }
+        if inner.byte(i) != 91 { return .None } // expect '['
+        let start = i
+        let in_sq = false
+        let in_dq = false
+        let esc = false
+        let found_end = false
+        i = i + 1
+        while i < inner.len() {
+            let b = inner.byte(i)
+            if esc { esc = false; i = i + 1; continue }
+            if b == 92 && in_dq { esc = true; i = i + 1; continue }
+            if b == 34 && !in_sq { in_dq = !in_dq; i = i + 1; continue }
+            if b == 39 && !in_dq { in_sq = !in_sq; i = i + 1; continue }
+            if b == 93 && !in_sq && !in_dq { // ']'
+                let seg = inner[start..i + 1].clone()
+                let parsed_row = parse_flow_list(seg[0..seg.len()])
+                let cleaned: Vec<str> = []
+                for item in parsed_row {
+                    let s = item.trim()
+                    if s.len() > 0 { cleaned.push(s) }
+                }
+                if cleaned.len() > 0 { rows.push(cleaned) }
+                i = i + 1
+                found_end = true
+                break
+            }
+            i = i + 1
+        }
+        if !found_end { return .None }
+    }
+    .Some(rows)
+}
+
+priv fn parse_board_rows_from_kv(entries: [backlog_blood.types.KvEntry]) -> Vec<Vec<str>> {
+    let raw_opt = kv_get(entries, "board_rows")
+    if raw_opt.is_none() { return [] }
+    let items = kv_get_list(entries, "board_rows")
+    if items.len() > 0 {
+        // Check if it was a single inline 2D flow array like `[["To Do","In Progress"],["Done"]]`
+        if items.len() == 1 && items[0].trim().starts_with("[") {
+            if parse_board_rows_2d(items[0]) is .Some(r2d) {
+                if r2d.len() > 0 { return r2d }
+            }
+        }
+        let rows: Vec<Vec<str>> = []
+        for item in items {
+            let t = item.trim()
+            if t.len() == 0 { continue }
+            let row: Vec<str> = if t.starts_with("[") && t.ends_with("]") {
+                parse_flow_list(t[0..t.len()])
+            } else {
+                let parts: Vec<str> = []
+                for p in t.split(",") {
+                    let pt = p.trim()
+                    if pt.len() > 0 { parts.push(pt) }
+                }
+                parts
+            }
+            let cleaned: Vec<str> = []
+            for c in row {
+                let ct = c.trim()
+                if ct.len() > 0 { cleaned.push(ct) }
+            }
+            if cleaned.len() > 0 { rows.push(cleaned) }
+        }
+        return rows
+    }
+    if kv_get_scalar(entries, "board_rows") is .Some(s) {
+        return parse_board_rows_2d(s) ?? []
+    }
+    []
+}
+
+pub fn serialize_board_rows_json(rows: [Vec<str>]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(91)
+    for ri in 0..rows.len() {
+        if ri > 0 { out.push_byte(44) }
+        out.push_byte(91)
+        let row = rows[ri]
+        for ci in 0..row.len() {
+            if ci > 0 { out.push_byte(44) }
+            out.push_str(yaml_double_quote(row[ci]))
+        }
+        out.push_byte(93)
+    }
+    out.push_byte(93)
+    try { out.to_str()? } catch { _ => "[]" }
+}
+
+pub fn push_yaml_board_rows(mut out: std.bytes.Bytes, rows: [Vec<str>]) {
+    out.push_str("board_rows:\n")
+    for row in rows {
+        out.push_str("  - [")
+        for ci in 0..row.len() {
+            if ci > 0 { out.push_str(", ") }
+            out.push_str(yaml_double_quote(row[ci]))
+        }
+        out.push_str("]\n")
+    }
+}
+
+pub fn parse_config(text: str) -> backlog_blood.types.BacklogConfig {
+    let entries = parse_yaml_kv(strip_bom(text))
+    let cfg = backlog_blood.types.default_config("Project")
+    if kv_get_scalar(entries.view_of(), "project_name") is .Some(v) { cfg.project_name = v }
+    let da = kv_get_list(entries.view_of(), "default_assignee")
+    if da.len() > 0 { cfg.default_assignee = da }
+    if kv_get_scalar(entries.view_of(), "default_reporter") is .Some(v) { cfg.default_reporter = .Some(v) }
+    if kv_get_scalar(entries.view_of(), "default_status") is .Some(v) { cfg.default_status = v }
+    let st = kv_get_list(entries.view_of(), "statuses")
+    if st.len() > 0 { cfg.statuses = st }
+    let ds = kv_get_list(entries.view_of(), "decision_statuses")
+    if ds.len() > 0 { cfg.decision_statuses = ds }
+    if kv_get(entries.view_of(), "labels").is_some() { cfg.labels = kv_get_list(entries.view_of(), "labels") }
+    let ty = kv_get_list(entries.view_of(), "types")
+    if ty.len() > 0 { cfg.types = ty }
+    let pr = kv_get_list(entries.view_of(), "priorities")
+    if pr.len() > 0 { cfg.priorities = pr }
+    if kv_get(entries.view_of(), "projects").is_some() { cfg.projects = kv_get_list(entries.view_of(), "projects") }
+    if kv_get(entries.view_of(), "definition_of_done").is_some() {
+        cfg.definition_of_done = kv_get_list(entries.view_of(), "definition_of_done")
+    }
+    if kv_get_scalar(entries.view_of(), "date_format") is .Some(v) { cfg.date_format = v }
+    if kv_get_scalar(entries.view_of(), "max_column_width") is .Some(v) {
+        cfg.max_column_width = parse_u64_val(v, 20)
+    }
+    if kv_get_scalar(entries.view_of(), "default_editor") is .Some(v) { cfg.default_editor = .Some(v) }
+    if kv_get_scalar(entries.view_of(), "auto_open_browser") is .Some(v) {
+        cfg.auto_open_browser = parse_bool_val(v, true)
+    }
+    if kv_get_scalar(entries.view_of(), "hide_empty_columns") is .Some(v) {
+        cfg.hide_empty_columns = .Some(parse_bool_val(v, false))
+    }
+    if kv_get(entries.view_of(), "board_rows").is_some() {
+        cfg.board_rows = parse_board_rows_from_kv(entries.view_of())
+    }
+    if kv_get_scalar(entries.view_of(), "default_port") is .Some(v) {
+        cfg.default_port = parse_u64_val(v, 6420)
+    }
+    if kv_get_scalar(entries.view_of(), "browser_hostname") is .Some(v) { cfg.browser_hostname = v }
+    if kv_get_scalar(entries.view_of(), "remote_operations") is .Some(v) {
+        cfg.remote_operations = parse_bool_val(v, true)
+    }
+    if kv_get_scalar(entries.view_of(), "auto_commit") is .Some(v) {
+        cfg.auto_commit = parse_bool_val(v, false)
+    }
+    if kv_get_scalar(entries.view_of(), "filesystem_only") is .Some(v) {
+        cfg.filesystem_only = parse_bool_val(v, false)
+    } else if kv_get_scalar(entries.view_of(), "filesystemOnly") is .Some(v) {
+        cfg.filesystem_only = parse_bool_val(v, false)
+    }
+    if kv_get_scalar(entries.view_of(), "zero_padded_ids") is .Some(v) {
+        let z = parse_u64_val(v, 0)
+        cfg.zero_padded_ids = if z > 0 { .Some(z) } else { .None }
+    }
+    if kv_get_scalar(entries.view_of(), "bypass_git_hooks") is .Some(v) {
+        cfg.bypass_git_hooks = parse_bool_val(v, false)
+    }
+    if kv_get_scalar(entries.view_of(), "check_active_branches") is .Some(v) {
+        cfg.check_active_branches = parse_bool_val(v, true)
+    }
+    if kv_get_scalar(entries.view_of(), "active_branch_days") is .Some(v) {
+        cfg.active_branch_days = parse_u64_val(v, 30)
+    }
+    if kv_get_scalar(entries.view_of(), "onStatusChange") is .Some(v) {
+        cfg.on_status_change = .Some(v)
+    } else if kv_get_scalar(entries.view_of(), "on_status_change") is .Some(v) {
+        cfg.on_status_change = .Some(v)
+    }
+    if kv_get_scalar(entries.view_of(), "task_prefix") is .Some(v) { cfg.task_prefix = v }
+    if kv_get_scalar(entries.view_of(), "backlog_directory") is .Some(v) {
+        cfg.backlog_directory = v
+    } else if kv_get_scalar(entries.view_of(), "backlogDirectory") is .Some(v) {
+        cfg.backlog_directory = v
+    }
+    cfg
+}
+
+pub fn serialize_config(cfg: backlog_blood.types.BacklogConfig) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("project_name: ")
+    out.push_str(yaml_double_quote(cfg.project_name))
+    out.push_byte(10)
+    if cfg.default_assignee.len() > 0 {
+        push_yaml_flow_list(mut out, "default_assignee", cfg.default_assignee.view_of())
+    }
+    if cfg.default_reporter is .Some(r) {
+        out.push_str("default_reporter: ")
+        out.push_str(yaml_double_quote(r))
+        out.push_byte(10)
+    }
+    out.push_str("default_status: ")
+    out.push_str(yaml_double_quote(cfg.default_status))
+    out.push_byte(10)
+    push_yaml_flow_list(mut out, "statuses", cfg.statuses.view_of())
+    push_yaml_flow_list(mut out, "decision_statuses", cfg.decision_statuses.view_of())
+    push_yaml_flow_list(mut out, "labels", cfg.labels.view_of())
+    if cfg.types.len() > 0 {
+        push_yaml_flow_list(mut out, "types", cfg.types.view_of())
+    }
+    if cfg.priorities.len() > 0 {
+        push_yaml_flow_list(mut out, "priorities", cfg.priorities.view_of())
+    }
+    if cfg.projects.len() > 0 {
+        push_yaml_flow_list(mut out, "projects", cfg.projects.view_of())
+    }
+    push_yaml_flow_list(mut out, "definition_of_done", cfg.definition_of_done.view_of())
+    out.push_str("date_format: ")
+    out.push_str(cfg.date_format)
+    out.push_byte(10)
+    out.push_str("max_column_width: ")
+    out.push_u64(cfg.max_column_width)
+    out.push_byte(10)
+    if cfg.default_editor is .Some(ed) {
+        out.push_str("default_editor: ")
+        out.push_str(yaml_quote_str(ed))
+        out.push_byte(10)
+    }
+    out.push_str("auto_open_browser: ")
+    out.push_str(if cfg.auto_open_browser { "true\n" } else { "false\n" })
+    if cfg.hide_empty_columns is .Some(h) {
+        out.push_str("hide_empty_columns: ")
+        out.push_str(if h { "true\n" } else { "false\n" })
+    }
+    if cfg.board_rows.len() > 0 {
+        push_yaml_board_rows(mut out, cfg.board_rows.view_of())
+    }
+    out.push_str("default_port: ")
+    out.push_u64(cfg.default_port)
+    out.push_byte(10)
+    out.push_str("browser_hostname: ")
+    out.push_str(yaml_double_quote(cfg.browser_hostname))
+    out.push_byte(10)
+    out.push_str("remote_operations: ")
+    out.push_str(if cfg.remote_operations { "true\n" } else { "false\n" })
+    out.push_str("auto_commit: ")
+    out.push_str(if cfg.auto_commit { "true\n" } else { "false\n" })
+    out.push_str("filesystem_only: ")
+    out.push_str(if cfg.filesystem_only { "true\n" } else { "false\n" })
+    if cfg.zero_padded_ids is .Some(z) {
+        out.push_str("zero_padded_ids: ")
+        out.push_u64(z)
+        out.push_byte(10)
+    }
+    out.push_str("bypass_git_hooks: ")
+    out.push_str(if cfg.bypass_git_hooks { "true\n" } else { "false\n" })
+    out.push_str("check_active_branches: ")
+    out.push_str(if cfg.check_active_branches { "true\n" } else { "false\n" })
+    out.push_str("active_branch_days: ")
+    out.push_u64(cfg.active_branch_days)
+    out.push_byte(10)
+    if cfg.on_status_change is .Some(cb) {
+        out.push_str("onStatusChange: ")
+        out.push_str(yaml_double_quote(cb))
+        out.push_byte(10)
+    }
+    out.push_str("task_prefix: ")
+    out.push_str(yaml_double_quote(cfg.task_prefix))
+    out.push_byte(10)
+    try { out.to_str()? } catch { _ => "" }
+}
+
+priv fn format_config_field_line(cfg: backlog_blood.types.BacklogConfig, key: str) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    if key == "project_name" { out.push_str("project_name: "); out.push_str(yaml_double_quote(cfg.project_name)) }
+    else if key == "default_assignee" {
+        if cfg.default_assignee.len() == 0 { return .None }
+        push_yaml_flow_list(mut out, "default_assignee", cfg.default_assignee.view_of())
+        return .Some((try { out.to_str()? } catch { _ => "" }).trim())
+    } else if key == "default_reporter" {
+        match cfg.default_reporter { .Some(r) => { out.push_str("default_reporter: "); out.push_str(yaml_double_quote(r)) }, .None => return .None }
+    } else if key == "default_status" { out.push_str("default_status: "); out.push_str(yaml_double_quote(cfg.default_status)) }
+    else if key == "statuses" { push_yaml_flow_list(mut out, "statuses", cfg.statuses.view_of()); return .Some((try { out.to_str()? } catch { _ => "" }).trim()) }
+    else if key == "decision_statuses" { push_yaml_flow_list(mut out, "decision_statuses", cfg.decision_statuses.view_of()); return .Some((try { out.to_str()? } catch { _ => "" }).trim()) }
+    else if key == "labels" { push_yaml_flow_list(mut out, "labels", cfg.labels.view_of()); return .Some((try { out.to_str()? } catch { _ => "" }).trim()) }
+    else if key == "types" {
+        if cfg.types.len() == 0 { return .None }
+        push_yaml_flow_list(mut out, "types", cfg.types.view_of())
+        return .Some((try { out.to_str()? } catch { _ => "" }).trim())
+    } else if key == "priorities" {
+        if cfg.priorities.len() == 0 { return .None }
+        push_yaml_flow_list(mut out, "priorities", cfg.priorities.view_of())
+        return .Some((try { out.to_str()? } catch { _ => "" }).trim())
+    } else if key == "projects" {
+        if cfg.projects.len() == 0 { return .None }
+        push_yaml_flow_list(mut out, "projects", cfg.projects.view_of())
+        return .Some((try { out.to_str()? } catch { _ => "" }).trim())
+    } else if key == "definition_of_done" { push_yaml_flow_list(mut out, "definition_of_done", cfg.definition_of_done.view_of()); return .Some((try { out.to_str()? } catch { _ => "" }).trim()) }
+    else if key == "date_format" { out.push_str("date_format: "); out.push_str(cfg.date_format) }
+    else if key == "max_column_width" { out.push_str("max_column_width: "); out.push_u64(cfg.max_column_width) }
+    else if key == "default_editor" {
+        match cfg.default_editor { .Some(ed) => { out.push_str("default_editor: "); out.push_str(yaml_quote_str(ed)) }, .None => return .None }
+    } else if key == "auto_open_browser" { out.push_str(if cfg.auto_open_browser { "auto_open_browser: true" } else { "auto_open_browser: false" }) }
+    else if key == "hide_empty_columns" {
+        match cfg.hide_empty_columns { .Some(h) => out.push_str(if h { "hide_empty_columns: true" } else { "hide_empty_columns: false" }), .None => return .None }
+    } else if key == "board_rows" {
+        if cfg.board_rows.len() == 0 { return .None }
+        push_yaml_board_rows(mut out, cfg.board_rows.view_of())
+        return .Some((try { out.to_str()? } catch { _ => "" }).trim())
+    } else if key == "default_port" { out.push_str("default_port: "); out.push_u64(cfg.default_port) }
+    else if key == "browser_hostname" { out.push_str("browser_hostname: "); out.push_str(yaml_double_quote(cfg.browser_hostname)) }
+    else if key == "remote_operations" { out.push_str(if cfg.remote_operations { "remote_operations: true" } else { "remote_operations: false" }) }
+    else if key == "auto_commit" { out.push_str(if cfg.auto_commit { "auto_commit: true" } else { "auto_commit: false" }) }
+    else if key == "filesystem_only" { out.push_str(if cfg.filesystem_only { "filesystem_only: true" } else { "filesystem_only: false" }) }
+    else if key == "zero_padded_ids" {
+        match cfg.zero_padded_ids { .Some(z) => { out.push_str("zero_padded_ids: "); out.push_u64(z) }, .None => return .None }
+    } else if key == "bypass_git_hooks" { out.push_str(if cfg.bypass_git_hooks { "bypass_git_hooks: true" } else { "bypass_git_hooks: false" }) }
+    else if key == "check_active_branches" { out.push_str(if cfg.check_active_branches { "check_active_branches: true" } else { "check_active_branches: false" }) }
+    else if key == "active_branch_days" { out.push_str("active_branch_days: "); out.push_u64(cfg.active_branch_days) }
+    else if key == "onStatusChange" {
+        match cfg.on_status_change { .Some(cb) => { out.push_str("onStatusChange: "); out.push_str(yaml_double_quote(cb)) }, .None => return .None }
+    } else if key == "task_prefix" { out.push_str("task_prefix: "); out.push_str(yaml_double_quote(cfg.task_prefix)) }
+    else if key == "backlog_directory" { out.push_str("backlog_directory: "); out.push_str(yaml_double_quote(cfg.backlog_directory)) }
+    else { return .None }
+    .Some(try { out.to_str()? } catch { _ => "" })
+}
+
+priv fn canonical_config_key(raw: str) -> Option<str> {
+    if raw == "filesystemOnly" { return .Some("filesystem_only") }
+    if raw == "on_status_change" { return .Some("onStatusChange") }
+    if raw == "backlogDirectory" { return .Some("backlog_directory") }
+    if raw == "project_name" || raw == "default_assignee" || raw == "default_reporter"
+        || raw == "default_status" || raw == "statuses" || raw == "decision_statuses"
+        || raw == "labels" || raw == "types" || raw == "priorities" || raw == "projects"
+        || raw == "definition_of_done" || raw == "date_format" || raw == "max_column_width"
+        || raw == "default_editor" || raw == "auto_open_browser" || raw == "hide_empty_columns"
+        || raw == "board_rows" || raw == "default_port" || raw == "browser_hostname"
+        || raw == "remote_operations" || raw == "auto_commit" || raw == "filesystem_only"
+        || raw == "zero_padded_ids" || raw == "bypass_git_hooks" || raw == "check_active_branches"
+        || raw == "active_branch_days" || raw == "onStatusChange" || raw == "task_prefix"
+        || raw == "backlog_directory" {
+        .Some(raw.clone())
+    } else {
+        .None
+    }
+}
+
+// Preserves comments, blank lines, and unknown/custom top-level keys from original config.yml.
+pub fn serialize_config_preserving(cfg: backlog_blood.types.BacklogConfig, original: str) -> str {
+    if original.trim().len() == 0 {
+        return serialize_config(cfg)
+    }
+    let out = std.bytes.Bytes.with_capacity(original.len() + 256)
+    let seen: Set<str> = Set.new()
+    let lines = original.lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        let lv = trim_cr(lines[i][0..lines[i].len()])
+        let lt = trim_ascii(lv)
+        if lt.len() == 0 || lt.byte(0) == 35 || leading_spaces(lv) > 0 {
+            out.push_str(lv.to_owned())
+            out.push_byte(10)
+            i = i + 1
+            continue
+        }
+        match find_key_colon(lt) {
+            .Some(cpos) => {
+                let raw_key = unquote_scalar(lt[0..cpos])
+                match canonical_config_key(raw_key) {
+                    .Some(ck) => {
+                        seen.insert(ck.clone())
+                        if format_config_field_line(cfg, ck) is .Some(new_line) {
+                            out.push_str(new_line)
+                            out.push_byte(10)
+                        }
+                        // Skip any indented continuation lines of the replaced key
+                        let j = i + 1
+                        while j < lines.len() {
+                            let nv = trim_cr(lines[j][0..lines[j].len()])
+                            let nt = trim_ascii(nv)
+                            if nt.len() > 0 && leading_spaces(nv) > 0 {
+                                j = j + 1
+                            } else {
+                                break
+                            }
+                        }
+                        i = j
+                        continue
+                    }
+                    .None => {
+                        out.push_str(lv.to_owned())
+                        out.push_byte(10)
+                    }
+                }
+            }
+            .None => {
+                out.push_str(lv.to_owned())
+                out.push_byte(10)
+            }
+        }
+        i = i + 1
+    }
+    let required_keys = [
+        "project_name", "default_assignee", "default_reporter", "default_status",
+        "statuses", "decision_statuses", "labels", "types", "priorities",
+        "projects", "definition_of_done", "date_format", "max_column_width",
+        "default_editor", "auto_open_browser", "hide_empty_columns", "board_rows",
+        "default_port", "browser_hostname", "remote_operations", "auto_commit",
+        "filesystem_only", "zero_padded_ids", "bypass_git_hooks",
+        "check_active_branches", "active_branch_days", "onStatusChange",
+        "task_prefix", "backlog_directory",
+    ]
+    for rk in required_keys {
+        if !seen.contains(rk) {
+            if format_config_field_line(cfg, rk) is .Some(nl) {
+                out.push_str(nl)
+                out.push_byte(10)
+            }
+        }
+    }
+    try { out.to_str()? } catch { _ => serialize_config(cfg) }
+}

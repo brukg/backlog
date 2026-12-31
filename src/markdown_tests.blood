@@ -1,0 +1,97 @@
+namespace backlog_blood.markdown
+
+test "parse and round-trip task" {
+    let sample = r#"---
+id: BACK-200
+title: Add Claude Code integration
+status: To Do
+assignee:
+  - '@alice'
+created_date: '2025-07-23'
+updated_date: '2025-09-06 21:22'
+labels:
+  - enhancement
+  - developer-experience
+dependencies:
+  - task-24.1
+priority: medium
+custom_meta: keep_me
+---
+
+## Description
+
+Enable Claude Code integration.
+
+## Acceptance Criteria
+<!-- AC:BEGIN -->
+- [ ] #1 First criterion
+- [x] #2 Second criterion
+<!-- AC:END -->
+
+## Definition of Done
+<!-- DOD:BEGIN -->
+- [x] #1 Tests pass
+<!-- DOD:END -->
+"#
+    let t = parse_task(sample)
+    assert t.id == "BACK-200"
+    assert t.title == "Add Claude Code integration"
+    assert t.status == "To Do"
+    assert t.assignee.len() == 1
+    assert t.assignee[0] == "@alice"
+    assert t.labels.len() == 2
+    assert t.dependencies.len() == 1
+    assert t.priority == .Some("medium")
+    assert t.acceptance_criteria.len() == 2
+    assert !t.acceptance_criteria[0].checked
+    assert t.acceptance_criteria[1].checked
+    assert t.definition_of_done.len() == 1
+    assert t.definition_of_done[0].checked
+    assert t.unknown_frontmatter.len() == 1
+    assert t.unknown_frontmatter[0].key == "custom_meta"
+
+    let out = serialize_task(t)
+    let t2 = parse_task(out)
+    assert t2.id == t.id
+    assert t2.title == t.title
+    assert t2.status == t.status
+    assert t2.labels.len() == 2
+    assert t2.acceptance_criteria.len() == 2
+    assert t2.definition_of_done.len() == 1
+    assert t2.unknown_frontmatter.len() == 1
+}
+
+test "parse real Backlog.md config and corpus" {
+    provide { std.sys.Host } {
+        let cfg_text = std.sys.Fs.read_text("/home/phoenix/open-source/Backlog.md/backlog/config.yml")?
+        let cfg = backlog_blood.yaml_fm.parse_config(cfg_text)
+        assert cfg.project_name == "Backlog.md"
+        assert cfg.task_prefix == "back"
+        assert cfg.statuses.len() == 3
+
+        let entries = std.sys.Fs.list("/home/phoenix/open-source/Backlog.md/backlog/tasks")?
+        let parsed: u64 = 0
+        for e in entries {
+            if e.name.ends_with(".md") && e.name != "README.md" && e.name != "readme.md" {
+                let path = std.path.join("/home/phoenix/open-source/Backlog.md/backlog/tasks", e.name)
+                let txt = std.sys.Fs.read_text(path)?
+                let t = parse_task(txt)
+                assert t.id.len() > 0
+                parsed = parsed + 1
+            }
+        }
+        assert parsed >= 240
+    }
+}
+
+test "parse YAML folded block scalar titles from real Backlog.md tasks" {
+    provide { std.sys.Host } {
+        let p = "/home/phoenix/open-source/Backlog.md/backlog/tasks/back-628 - Stop-findIdentity-rename-fallback-from-publishing-freshness-without-installing-the-corpus.md"
+        let txt = std.sys.Fs.read_text(p)?
+        let t = parse_task(txt)
+        assert !t.title.starts_with(">-")
+        assert !t.title.contains("\n")
+        assert t.title.contains("Stop findIdentity")
+        assert t.title.contains("corpus")
+    }
+}

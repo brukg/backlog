@@ -1,0 +1,1962 @@
+namespace backlog_blood.tui_app
+
+// Interactive terminal UI matching Backlog.md v1.57.4 (`feat/board-rows`) 1:1.
+// Views: Kanban Board (.Board), Split-pane Tasks+Details (.Tasks), and standalone Overview (.Overview).
+// Tab toggles strictly between .Board and .Tasks. Overview is standalone.
+
+@derive(Copy, Eq, Show)
+pub enum Tab {
+    Board,
+    Tasks,
+    Overview,
+}
+
+@derive(Copy, Eq, Show)
+pub enum FocusPane {
+    Board,
+    List,
+    Detail,
+    Filters,
+}
+
+@derive(Copy, Eq, Show)
+pub enum OverlayKind {
+    None,
+    TaskPopup,
+    HelpPopup,
+    FilterPopup,
+    NewTask,
+    EditTask,
+    ConfirmArchive,
+    QuestionsPopup,
+}
+
+@derive(Copy, Eq, Show)
+pub enum FilterField {
+    None,
+    Status,
+    Type,
+    Priority,
+    Milestone,
+    Labels,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Msg {
+    None,
+    SelectCol(u64),
+    SelectBoardItem(u64, u64),
+    SelectTaskRow(u64),
+    FocusListPane,
+    FocusDetailPane,
+    StartSearch,
+    OpenFilter(FilterField),
+    PickFilterChoice(u64),
+    CloseOverlay,
+    ConfirmArchive,
+    CancelArchive,
+}
+
+pub struct AppState {
+    root_dir: str = ""
+    project_name: str = "Backlog"
+    tab: Tab = .Board
+    focus: FocusPane = .Board
+    overlay: OverlayKind = .None
+    statuses: Vec<str> = ["To Do", "In Progress", "Done"]
+    board_rows: Vec<Vec<str>> = []
+    hide_empty_columns: bool = false
+    tasks: Vec<backlog_blood.types.Task> = []
+    milestones: Vec<backlog_blood.types.Milestone> = []
+    stats: backlog_blood.types.ProjectStats = backlog_blood.types.ProjectStats {}
+    selected_col: u64 = 0
+    selected_row: u64 = 0
+    detail_scroll: u64 = 0
+    search_mode: bool = false
+    search_query: str = ""
+    filter_status: str = ""
+    filter_type: str = ""
+    filter_priority: str = ""
+    filter_milestone: str = ""
+    filter_label: str = ""
+    filter_needs_feedback: bool = false
+    // Filter popup state
+    filter_field: FilterField = .None
+    filter_choices: Vec<str> = []
+    filter_cursor: u64 = 0
+    // Board interactive move mode
+    move_active: bool = false
+    move_task_id: str = ""
+    move_orig_status: str = ""
+    move_orig_idx: u64 = 0
+    move_target_status: str = ""
+    move_target_idx: u64 = 0
+    // New/Edit task composer overlay state
+    composer_field: u64 = 0
+    composer_title: str = ""
+    composer_desc: str = ""
+    composer_status: str = ""
+    composer_priority: str = ""
+    composer_task_id: str = ""
+    // Questions overlay state
+    questions_input: str = ""
+    questions_answer_idx: u64 = 0
+    // Single-line transient notice shown in place of the footer until next action
+    transient_notice: str = ""
+    // Last clicked row tracking for double-click open on board
+    last_click_col: u64 = 0
+    last_click_row: u64 = 0
+}
+
+pub fn load_app_state(root_dir: str) -> AppState needs { std.sys.Fs, std.sys.Clock } {
+    let store = try { backlog_blood.store.ProjectStore.open(root_dir)? } catch {
+        _ => return AppState { root_dir: root_dir.clone() }
+    }
+    let active = store.load_active_tasks()
+    let archived = store.load_archived_tasks()
+    let drafts = store.load_drafts()
+    let docs = store.load_docs()
+    let decs = store.load_decisions()
+    let ms = store.load_milestones()
+    let st = backlog_blood.analysis.compute_statistics(
+        active.view_of(), archived.view_of(), drafts.view_of(),
+        docs.view_of(), decs.view_of(), ms.view_of(),
+        store.config, backlog_blood.store.current_date_utc(),
+    )
+    let state = AppState {
+        root_dir: root_dir.clone(),
+        project_name: store.config.project_name.clone(),
+        statuses: store.config.statuses.clone(),
+        board_rows: store.config.board_rows.clone(),
+        hide_empty_columns: store.config.hide_empty_columns ?? false,
+        tasks: active,
+        milestones: ms,
+        stats: st,
+    }
+    let cols = visible_board_columns(state)
+    for ci in 0..cols.len() {
+        if column_task_indices(state, cols[ci]).len() > 0 {
+            state.selected_col = ci
+            break
+        }
+    }
+    state
+}
+
+priv fn single_line(s: str) -> str {
+    if s.contains("\n") || s.contains("\r") {
+        s.replace("\r\n", " ").replace("\n", " ").replace("\r", " ").trim()
+    } else {
+        s.clone()
+    }
+}
+
+priv fn is_terminal_status(status: str, statuses: [str]) -> bool {
+    let l = std.text.ascii_lower_str(status.trim())
+    if statuses.len() > 0 {
+        let last = std.text.ascii_lower_str(statuses[statuses.len() - 1].trim())
+        if l == last { return true }
+    }
+    l == "done" || l == "completed" || l == "closed" || l == "shipped"
+}
+
+priv fn status_icon(status: str, statuses: [str]) -> str {
+    if is_terminal_status(status, statuses) { return "✔" }
+    let l = std.text.ascii_lower_str(status.trim())
+    if l == "in progress" { "◒" }
+    else if l == "blocked" { "●" }
+    else if l == "review" { "◆" }
+    else if l == "testing" { "▣" }
+    else { "○" }
+}
+
+priv fn status_ink(status: str, statuses: [str], th: tui.Theme) -> tui.InkPen {
+    if is_terminal_status(status, statuses) { return th.ok }
+    let l = std.text.ascii_lower_str(status.trim())
+    if l == "in progress" { th.warn }
+    else if l == "blocked" { th.danger }
+    else if l == "review" { th.accent }
+    else if l == "testing" { th.link }
+    else { th.text }
+}
+
+priv fn priority_marker(priority: Option<str>) -> str {
+    match priority {
+        .Some(p) => {
+            let l = std.text.ascii_lower_str(p.trim())
+            if l == "high" { "↑" }
+            else if l == "medium" { "→" }
+            else if l == "low" { "↓" }
+            else { "-" }
+        }
+        .None => "-",
+    }
+}
+
+priv fn priority_ink(priority: Option<str>, th: tui.Theme) -> tui.InkPen {
+    match priority {
+        .Some(p) => {
+            let l = std.text.ascii_lower_str(p.trim())
+            if l == "high" { th.danger }
+            else if l == "medium" { th.warn }
+            else if l == "low" { th.ok }
+            else { th.quiet }
+        }
+        .None => th.quiet,
+    }
+}
+
+priv fn has_move_blocking_filters(s: AppState) -> bool {
+    s.search_query.trim().len() > 0
+        || s.filter_type.len() > 0
+        || s.filter_priority.len() > 0
+        || s.filter_milestone.len() > 0
+        || s.filter_label.len() > 0
+        || s.filter_needs_feedback
+}
+
+priv fn task_passes_filters(s: AppState, t: backlog_blood.types.Task) -> bool {
+    let q = std.text.ascii_lower_str(s.search_query.trim())
+    if q.len() > 0 {
+        let hay = std.text.ascii_lower_str("${t.id} ${t.title} ${t.status} ${t.description}")
+        if !hay.contains(q) { return false }
+    }
+    if s.filter_status.len() > 0 && !std.text.eq_ignore_ascii_case(t.status, s.filter_status) {
+        return false
+    }
+    if s.filter_type.len() > 0 {
+        match t.task_type {
+            .Some(tt) => if !std.text.eq_ignore_ascii_case(tt, s.filter_type) { return false },
+            .None => return false,
+        }
+    }
+    if s.filter_priority.len() > 0 {
+        match t.priority {
+            .Some(tp) => if !std.text.eq_ignore_ascii_case(tp, s.filter_priority) { return false },
+            .None => return false,
+        }
+    }
+    if s.filter_milestone.len() > 0 {
+        match t.milestone {
+            .Some(tm) => if !std.text.eq_ignore_ascii_case(tm, s.filter_milestone) { return false },
+            .None => return false,
+        }
+    }
+    if s.filter_label.len() > 0 {
+        let matched = false
+        for lb in t.labels {
+            if std.text.eq_ignore_ascii_case(lb, s.filter_label) { matched = true; break }
+        }
+        if !matched { return false }
+    }
+    if s.filter_needs_feedback && !backlog_blood.analysis.task_needs_feedback(t) {
+        return false
+    }
+    true
+}
+
+priv fn column_task_indices_raw(s: AppState, status: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.tasks.len() {
+        let t = s.tasks[i]
+        if !std.text.eq_ignore_ascii_case(t.status, status) { continue }
+        if !task_passes_filters(s, t) { continue }
+        out.push(i)
+    }
+    out
+}
+
+priv fn column_task_indices(s: AppState, status: str) -> Vec<u64> {
+    if !s.move_active || s.move_task_id.len() == 0 {
+        return column_task_indices_raw(s, status)
+    }
+    let moving_idx: Option<u64> = .None
+    for i in 0..s.tasks.len() {
+        if std.text.eq_ignore_ascii_case(s.tasks[i].id, s.move_task_id) {
+            moving_idx = .Some(i)
+            break
+        }
+    }
+    let base: Vec<u64> = []
+    for i in 0..s.tasks.len() {
+        let t = s.tasks[i]
+        if std.text.eq_ignore_ascii_case(t.id, s.move_task_id) { continue }
+        if !std.text.eq_ignore_ascii_case(t.status, status) { continue }
+        if !task_passes_filters(s, t) { continue }
+        base.push(i)
+    }
+    if std.text.eq_ignore_ascii_case(status, s.move_target_status) {
+        if moving_idx is .Some(mi) {
+            let pos = std.num.min(s.move_target_idx, base.len())
+            let projected: Vec<u64> = []
+            for j in 0..pos { projected.push(base[j]) }
+            projected.push(mi)
+            for j in pos..base.len() { projected.push(base[j]) }
+            return projected
+        }
+    }
+    base
+}
+
+// Sectioned task ordering matching original `sectionTasks`:
+// non-terminal statuses in config order first, terminal status last.
+priv fn list_task_indices(s: AppState) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let terminal_idxs: Vec<u64> = []
+    let seen: Vec<bool> = []
+    for _ in 0..s.tasks.len() { seen.push(false) }
+
+    for st in s.statuses {
+        let is_term = is_terminal_status(st, s.statuses.view_of())
+        for i in 0..s.tasks.len() {
+            if seen[i] { continue }
+            let t = s.tasks[i]
+            if !std.text.eq_ignore_ascii_case(t.status, st) { continue }
+            seen[i] = true
+            if !task_passes_filters(s, t) { continue }
+            if is_term { terminal_idxs.push(i) } else { out.push(i) }
+        }
+    }
+    for i in 0..s.tasks.len() {
+        if seen[i] { continue }
+        let t = s.tasks[i]
+        if !task_passes_filters(s, t) { continue }
+        if is_terminal_status(t.status, s.statuses.view_of()) {
+            terminal_idxs.push(i)
+        } else {
+            out.push(i)
+        }
+    }
+    for idx in terminal_idxs { out.push(idx) }
+    out
+}
+
+priv fn arranged_rows(s: AppState) -> Vec<Vec<str>> {
+    let candidate = if s.hide_empty_columns && !s.move_active {
+        let non_empty: Vec<str> = []
+        for st in s.statuses {
+            if column_task_indices_raw(s, st).len() > 0 {
+                non_empty.push(st.clone())
+            }
+        }
+        if non_empty.len() > 0 { non_empty } else { s.statuses.clone() }
+    } else {
+        s.statuses.clone()
+    }
+    backlog_blood.analysis.arrange_board_rows(candidate.view_of(), s.board_rows.view_of())
+}
+
+pub fn visible_board_columns(s: AppState) -> Vec<str> {
+    let rows = arranged_rows(s)
+    let out: Vec<str> = []
+    for r in rows {
+        for name in r {
+            out.push(name.clone())
+        }
+    }
+    if out.len() > 0 { out } else { s.statuses.clone() }
+}
+
+priv fn locate_col_in_rows(rows: [Vec<str>], col: u64) -> (u64, u64) {
+    let cursor: u64 = 0
+    for ri in 0..rows.len() {
+        let row = rows[ri]
+        for ci in 0..row.len() {
+            if cursor == col { return (ri, ci) }
+            cursor = cursor + 1
+        }
+    }
+    (0, 0)
+}
+
+priv fn flat_col_index(rows: [Vec<str>], target_row: u64, target_pos: u64) -> u64 {
+    let cursor: u64 = 0
+    for ri in 0..rows.len() {
+        if ri == target_row {
+            let max_p = if rows[ri].len() > 0 { rows[ri].len() - 1 } else { 0u64 }
+            let clamped = if target_pos < max_p { target_pos } else { max_p }
+            return cursor + clamped
+        }
+        cursor = cursor + rows[ri].len()
+    }
+    0
+}
+
+priv fn current_list_len(s: AppState) -> u64 {
+    if s.tab is .Board {
+        let cols = visible_board_columns(s)
+        if s.selected_col < cols.len() {
+            return column_task_indices(s, cols[s.selected_col]).len()
+        }
+        return 0
+    }
+    if s.tab is .Tasks {
+        return list_task_indices(s).len()
+    }
+    0
+}
+
+priv fn clamp_selection(mut s: AppState) {
+    let cols = visible_board_columns(s)
+    if s.tab is .Board {
+        if cols.len() == 0 {
+            s.selected_col = 0
+            s.selected_row = 0
+            return
+        }
+        if s.selected_col >= cols.len() {
+            s.selected_col = cols.len() - 1
+        }
+    }
+    let n = current_list_len(s)
+    if n == 0 {
+        s.selected_row = 0
+    } else if s.selected_row >= n {
+        s.selected_row = n - 1
+    }
+}
+
+pub fn selected_task_index(s: AppState) -> Option<u64> {
+    if s.tasks.len() == 0 { return .None }
+    if s.tab is .Board {
+        let cols = visible_board_columns(s)
+        if s.selected_col < cols.len() {
+            let idxs = column_task_indices(s, cols[s.selected_col])
+            if idxs.len() == 0 { return .None }
+            let ri = if s.selected_row < idxs.len() { s.selected_row } else { idxs.len() - 1 }
+            return .Some(idxs[ri])
+        }
+        return .None
+    }
+    let idxs = list_task_indices(s)
+    if idxs.len() == 0 { return .None }
+    let ri = if s.selected_row < idxs.len() { s.selected_row } else { idxs.len() - 1 }
+    .Some(idxs[ri])
+}
+
+priv fn pop_last_char(s: str) -> str {
+    if s.len() == 0 { return "" }
+    let end = std.text.floor_char_boundary(s, s.len() - 1)
+    s[0..end].clone()
+}
+
+priv fn append_ascii(s: str, code: u32) -> str {
+    if code < 32 || code > 126 { return s.clone() }
+    let b = std.bytes.Bytes.with_capacity(s.len() + 1)
+    b.push_str(s)
+    b.push_byte(code.to_u8())
+    try { b.to_str()? } catch { _ => s.clone() }
+}
+
+priv fn scroll_window(total: u64, sel: u64, vis: u64) -> (u64, u64) {
+    if total == 0 { return (0, 0) }
+    let win = if vis == 0 { 1u64 } else { vis }
+    let clamped = if sel >= total { total - 1 } else { sel }
+    let start = if clamped >= win { clamped + 1 - win } else { 0u64 }
+    let end = std.num.min(total, start + win)
+    (start, end)
+}
+
+priv fn collect_filter_choices(s: AppState, field: FilterField) -> Vec<str> {
+    let out: Vec<str> = ["All"]
+    match field {
+        .Status => {
+            for st in s.statuses {
+                if st.len() > 0 && !out.contains(st) { out.push(st.clone()) }
+            }
+        }
+        .Type => {
+            for t in s.tasks {
+                if t.task_type is .Some(tt) {
+                    if tt.len() > 0 && !out.contains(tt) { out.push(tt.clone()) }
+                }
+            }
+        }
+        .Priority => {
+            out.push("High")
+            out.push("Medium")
+            out.push("Low")
+        }
+        .Milestone => {
+            for m in s.milestones {
+                if m.id.len() > 0 && !out.contains(m.id) { out.push(m.id.clone()) }
+            }
+            for t in s.tasks {
+                if t.milestone is .Some(tm) {
+                    if tm.len() > 0 && !out.contains(tm) { out.push(tm.clone()) }
+                }
+            }
+        }
+        .Labels => {
+            for t in s.tasks {
+                for lb in t.labels {
+                    if lb.len() > 0 && !out.contains(lb) { out.push(lb.clone()) }
+                }
+            }
+        }
+        .None => {}
+    }
+    out
+}
+
+priv fn current_filter_value(s: AppState, field: FilterField) -> str {
+    match field {
+        .Status => s.filter_status.clone(),
+        .Type => s.filter_type.clone(),
+        .Priority => s.filter_priority.clone(),
+        .Milestone => s.filter_milestone.clone(),
+        .Labels => s.filter_label.clone(),
+        .None => "",
+    }
+}
+
+priv fn open_filter_popup(mut s: AppState, field: FilterField) {
+    if field is .None { return }
+    let choices = collect_filter_choices(s, field)
+    let cur = current_filter_value(s, field)
+    let cursor: u64 = 0
+    if cur.len() > 0 {
+        for i in 1..choices.len() {
+            if std.text.eq_ignore_ascii_case(choices[i], cur) {
+                cursor = i
+                break
+            }
+        }
+    }
+    s.filter_field = field
+    s.filter_choices = choices
+    s.filter_cursor = cursor
+    s.overlay = .FilterPopup
+}
+
+priv fn apply_filter_choice(mut s: AppState, choice_idx: u64) {
+    let val = if choice_idx == 0 || choice_idx >= s.filter_choices.len() {
+        ""
+    } else {
+        s.filter_choices[choice_idx].clone()
+    }
+    match s.filter_field {
+        .Status => s.filter_status = val,
+        .Type => s.filter_type = val,
+        .Priority => s.filter_priority = val,
+        .Milestone => s.filter_milestone = val,
+        .Labels => s.filter_label = val,
+        .None => {}
+    }
+    s.overlay = .None
+    s.filter_field = .None
+    s.selected_row = 0
+    s.detail_scroll = 0
+    clamp_selection(mut s)
+}
+
+priv fn enter_move_mode(mut s: AppState) {
+    if has_move_blocking_filters(s) {
+        s.transient_notice = "Clear filters before moving tasks."
+        return
+    }
+    let idx = match selected_task_index(s) { .Some(i) => i, .None => return }
+    let cols = visible_board_columns(s)
+    if s.selected_col >= cols.len() { return }
+    let cur_status = cols[s.selected_col].clone()
+    s.move_active = true
+    s.move_task_id = s.tasks[idx].id.clone()
+    s.move_orig_status = cur_status.clone()
+    s.move_orig_idx = s.selected_row
+    s.move_target_status = cur_status
+    s.move_target_idx = s.selected_row
+}
+
+priv fn cancel_move_mode(mut s: AppState) {
+    s.move_active = false
+    let orig_id = s.move_task_id.clone()
+    s.move_task_id = ""
+    let cols = visible_board_columns(s)
+    for ci in 0..cols.len() {
+        if std.text.eq_ignore_ascii_case(cols[ci], s.move_orig_status) {
+            s.selected_col = ci
+            let idxs = column_task_indices_raw(s, cols[ci])
+            for ri in 0..idxs.len() {
+                if std.text.eq_ignore_ascii_case(s.tasks[idxs[ri]].id, orig_id) {
+                    s.selected_row = ri
+                    return
+                }
+            }
+            s.selected_row = s.move_orig_idx
+            return
+        }
+    }
+}
+
+priv fn move_mode_base_len(s: AppState, status: str) -> u64 {
+    let count: u64 = 0
+    for t in s.tasks {
+        if std.text.eq_ignore_ascii_case(t.id, s.move_task_id) { continue }
+        if !std.text.eq_ignore_ascii_case(t.status, status) { continue }
+        if !task_passes_filters(s, t) { continue }
+        count = count + 1
+    }
+    count
+}
+
+priv fn commit_move_pure(mut s: AppState) {
+    if !s.move_active { return }
+    let tid = s.move_task_id.clone()
+    let target_st = s.move_target_status.clone()
+    let target_pos = s.move_target_idx
+    s.move_active = false
+    s.move_task_id = ""
+
+    let moving_idx: Option<u64> = .None
+    for i in 0..s.tasks.len() {
+        if std.text.eq_ignore_ascii_case(s.tasks[i].id, tid) {
+            moving_idx = .Some(i)
+            break
+        }
+    }
+    if moving_idx is .Some(mi) {
+        s.tasks[mi].status = target_st.clone()
+    }
+    let cols = visible_board_columns(s)
+    for ci in 0..cols.len() {
+        if std.text.eq_ignore_ascii_case(cols[ci], target_st) {
+            s.selected_col = ci
+            break
+        }
+    }
+    s.selected_row = target_pos
+    clamp_selection(mut s)
+}
+
+priv fn commit_move_disk(mut s: AppState) needs { std.sys.Fs, std.sys.Clock } {
+    if !s.move_active { return }
+    let tid = s.move_task_id.clone()
+    let target_st = s.move_target_status.clone()
+    let target_pos = s.move_target_idx
+    let no_change = std.text.eq_ignore_ascii_case(target_st, s.move_orig_status) && target_pos == s.move_orig_idx
+    commit_move_pure(mut s)
+    if no_change || s.root_dir.len() == 0 { return }
+
+    let store = try { backlog_blood.store.ProjectStore.open(s.root_dir)? } catch { _ => return }
+    let ts = backlog_blood.store.current_timestamp_utc()
+    // Build ordered IDs in target column so ordinal persistence matches preview.
+    let others: Vec<u64> = []
+    let moving_i: Option<u64> = .None
+    for i in 0..s.tasks.len() {
+        if std.text.eq_ignore_ascii_case(s.tasks[i].id, tid) {
+            moving_i = .Some(i)
+        } else if std.text.eq_ignore_ascii_case(s.tasks[i].status, target_st) {
+            others.push(i)
+        }
+    }
+    let ord_pos = std.num.min(target_pos, others.len())
+    let ordered: Vec<u64> = []
+    for j in 0..ord_pos { ordered.push(others[j]) }
+    if moving_i is .Some(mi) { ordered.push(mi) }
+    for j in ord_pos..others.len() { ordered.push(others[j]) }
+    for k in 0..ordered.len() {
+        let idx = ordered[k]
+        let new_ord = ((k + 1) * 1000).to_i64()
+        let t = s.tasks[idx].clone()
+        let needs_save = std.text.eq_ignore_ascii_case(t.id, tid) || (t.ordinal ?? -1i64) != new_ord
+        if needs_save {
+            s.tasks[idx].ordinal = .Some(new_ord)
+            t.ordinal = .Some(new_ord)
+            t.updated_date = .Some(ts.clone())
+            let _ = try { store.save_task(move t)? } catch { _ => return }
+        }
+    }
+}
+
+priv fn toggle_hide_empty_columns(mut s: AppState) needs { std.sys.Fs } {
+    s.hide_empty_columns = !s.hide_empty_columns
+    clamp_selection(mut s)
+    if s.root_dir.len() > 0 {
+        let store = try { backlog_blood.store.ProjectStore.open(s.root_dir)? } catch { _ => return }
+        store.config.hide_empty_columns = .Some(s.hide_empty_columns)
+        let _ = try { backlog_blood.store.save_config(store)? } catch { _ => {} }
+    }
+    s.transient_notice = if s.hide_empty_columns { "Hiding empty columns" } else { "Showing empty columns" }
+}
+
+priv fn open_new_task_overlay(mut s: AppState) {
+    s.overlay = .NewTask
+    s.composer_field = 0
+    s.composer_title = ""
+    s.composer_desc = ""
+    let cols = visible_board_columns(s)
+    s.composer_status = if s.tab is .Board && s.selected_col < cols.len() {
+        cols[s.selected_col].clone()
+    } else if s.statuses.len() > 0 {
+        s.statuses[0].clone()
+    } else {
+        "To Do"
+    }
+    s.composer_priority = ""
+    s.composer_task_id = ""
+}
+
+priv fn open_edit_task_overlay(mut s: AppState) {
+    let idx = match selected_task_index(s) { .Some(i) => i, .None => return }
+    let t = s.tasks[idx]
+    s.overlay = .EditTask
+    s.composer_field = 0
+    s.composer_task_id = t.id.clone()
+    s.composer_title = t.title.clone()
+    s.composer_desc = single_line(t.description)
+    s.composer_status = t.status.clone()
+    s.composer_priority = match t.priority { .Some(p) => p.clone(), .None => "" }
+}
+
+priv fn submit_composer_disk(mut s: AppState) needs { std.sys.Fs, std.sys.Clock } {
+    let title = s.composer_title.trim()
+    let is_edit = s.overlay is .EditTask
+    s.overlay = .None
+    if title.len() == 0 { return }
+    let prio_opt: Option<str> = if s.composer_priority.len() > 0 { .Some(s.composer_priority.clone()) } else { .None }
+    if is_edit {
+        let tid = s.composer_task_id.clone()
+        for i in 0..s.tasks.len() {
+            if std.text.eq_ignore_ascii_case(s.tasks[i].id, tid) {
+                s.tasks[i].title = title.clone()
+                s.tasks[i].description = s.composer_desc.clone()
+                s.tasks[i].status = s.composer_status.clone()
+                s.tasks[i].priority = prio_opt.clone()
+                if s.root_dir.len() > 0 {
+                    let store = try { backlog_blood.store.ProjectStore.open(s.root_dir)? } catch { _ => return }
+                    let t = s.tasks[i].clone()
+                    t.updated_date = .Some(backlog_blood.store.current_timestamp_utc())
+                    let _ = try { store.save_task(move t)? } catch { _ => return }
+                }
+                s.transient_notice = "Updated ${tid}."
+                return
+            }
+        }
+        return
+    }
+    if s.root_dir.len() == 0 {
+        let nid = "TASK-${std.text.show(s.tasks.len() + 1)}"
+        s.tasks.push(backlog_blood.types.Task {
+            id: nid.clone(),
+            title: title.clone(),
+            description: s.composer_desc.clone(),
+            status: s.composer_status.clone(),
+            priority: prio_opt,
+        })
+        s.transient_notice = "Created ${nid}."
+        return
+    }
+    let store = try { backlog_blood.store.ProjectStore.open(s.root_dir)? } catch { _ => return }
+    let t = backlog_blood.types.Task {
+        id: store.next_task_id(),
+        title: title.clone(),
+        description: s.composer_desc.clone(),
+        status: s.composer_status.clone(),
+        priority: prio_opt,
+        ordinal: .Some(1000),
+        created_date: backlog_blood.store.current_timestamp_utc(),
+    }
+    let saved = try { store.save_task(move t)? } catch { _ => return }
+    let fresh = load_app_state(s.root_dir)
+    s.tasks = fresh.tasks
+    s.stats = fresh.stats
+    clamp_selection(mut s)
+    s.transient_notice = "Created ${saved.id}."
+}
+
+priv fn archive_selected_disk(mut s: AppState) needs { std.sys.Fs, std.sys.Clock } {
+    s.overlay = .None
+    let idx = match selected_task_index(s) { .Some(i) => i, .None => return }
+    let tid = s.tasks[idx].id.clone()
+    if s.root_dir.len() == 0 {
+        s.transient_notice = "Archived ${tid}."
+        return
+    }
+    let store = try { backlog_blood.store.ProjectStore.open(s.root_dir)? } catch { _ => return }
+    let _ = try { store.archive_task(tid)? } catch { _ => return }
+    let fresh = load_app_state(s.root_dir)
+    s.tasks = fresh.tasks
+    s.stats = fresh.stats
+    s.detail_scroll = 0
+    clamp_selection(mut s)
+    s.transient_notice = "Archived ${tid}."
+}
+
+priv fn submit_question_disk(mut s: AppState) needs { std.sys.Fs, std.sys.Clock } {
+    let body = s.questions_input.trim()
+    s.questions_input = ""
+    if body.len() == 0 { return }
+    let idx = match selected_task_index(s) { .Some(i) => i, .None => return }
+    let ts = backlog_blood.store.current_timestamp_utc()
+    // If there is an unanswered question matching questions_answer_idx, answer it; else ask new.
+    let answered = false
+    for qi in 0..s.tasks[idx].questions.len() {
+        if s.tasks[idx].questions[qi].index == s.questions_answer_idx && s.tasks[idx].questions[qi].answer is .None {
+            s.tasks[idx].questions[qi].answer = .Some(backlog_blood.types.TaskQuestionMessage {
+                body: body.clone(),
+                created_date: ts.clone(),
+            })
+            answered = true
+            break
+        }
+    }
+    if !answered {
+        let next_q = s.tasks[idx].questions.len() + 1
+        s.tasks[idx].questions.push(backlog_blood.types.TaskQuestion {
+            index: next_q,
+            body: body.clone(),
+            created_date: ts.clone(),
+        })
+    }
+    if s.root_dir.len() > 0 {
+        let store = try { backlog_blood.store.ProjectStore.open(s.root_dir)? } catch { _ => return }
+        let t = s.tasks[idx].clone()
+        t.updated_date = .Some(ts)
+        let _ = try { store.save_task(move t)? } catch { _ => return }
+    }
+    s.overlay = .None
+    s.transient_notice = if answered { "Answered question." } else { "Added question." }
+}
+
+priv fn cycle_composer_status(mut s: AppState) {
+    if s.statuses.len() == 0 { return }
+    let next_idx: u64 = 0
+    for i in 0..s.statuses.len() {
+        if std.text.eq_ignore_ascii_case(s.statuses[i], s.composer_status) {
+            next_idx = (i + 1) % s.statuses.len()
+            break
+        }
+    }
+    s.composer_status = s.statuses[next_idx].clone()
+}
+
+priv fn cycle_composer_priority(mut s: AppState) {
+    let l = std.text.ascii_lower_str(s.composer_priority)
+    s.composer_priority = if l.len() == 0 { "high" }
+        else if l == "high" { "medium" }
+        else if l == "medium" { "low" }
+        else { "" }
+}
+
+priv fn move_selection_down(mut s: AppState) {
+    if s.overlay is .TaskPopup {
+        s.detail_scroll = s.detail_scroll + 1
+        return
+    }
+    if s.overlay is .FilterPopup {
+        if s.filter_cursor + 1 < s.filter_choices.len() {
+            s.filter_cursor = s.filter_cursor + 1
+        }
+        return
+    }
+    if s.tab is .Tasks && s.focus is .Detail {
+        s.detail_scroll = s.detail_scroll + 1
+        return
+    }
+    if s.tab is .Board && s.move_active {
+        let max_idx = move_mode_base_len(s, s.move_target_status)
+        if s.move_target_idx < max_idx {
+            s.move_target_idx = s.move_target_idx + 1
+            s.selected_row = s.move_target_idx
+        }
+        return
+    }
+    if s.tab is .Board {
+        let rows = arranged_rows(s)
+        let cur_len = current_list_len(s)
+        if rows.len() > 1 && (cur_len == 0 || s.selected_row + 1 >= cur_len) {
+            let loc = locate_col_in_rows(rows.view_of(), s.selected_col)
+            if loc.0 + 1 < rows.len() {
+                s.selected_col = flat_col_index(rows.view_of(), loc.0 + 1, loc.1)
+                s.selected_row = 0
+                return
+            }
+        }
+    }
+    let prev = s.selected_row
+    s.selected_row = s.selected_row + 1
+    clamp_selection(mut s)
+    if s.tab is .Tasks && s.selected_row != prev {
+        s.detail_scroll = 0
+    }
+}
+
+priv fn move_selection_up(mut s: AppState) {
+    if s.overlay is .TaskPopup {
+        if s.detail_scroll > 0 { s.detail_scroll = s.detail_scroll - 1 }
+        return
+    }
+    if s.overlay is .FilterPopup {
+        if s.filter_cursor > 0 { s.filter_cursor = s.filter_cursor - 1 }
+        return
+    }
+    if s.tab is .Tasks && s.focus is .Detail {
+        if s.detail_scroll > 0 { s.detail_scroll = s.detail_scroll - 1 }
+        return
+    }
+    if s.tab is .Board && s.move_active {
+        if s.move_target_idx > 0 {
+            s.move_target_idx = s.move_target_idx - 1
+            s.selected_row = s.move_target_idx
+        }
+        return
+    }
+    if s.tab is .Board && s.selected_row == 0 {
+        let rows = arranged_rows(s)
+        if rows.len() > 1 {
+            let loc = locate_col_in_rows(rows.view_of(), s.selected_col)
+            if loc.0 > 0 {
+                s.selected_col = flat_col_index(rows.view_of(), loc.0 - 1, loc.1)
+                let tlen = current_list_len(s)
+                s.selected_row = if tlen > 0 { tlen - 1 } else { 0u64 }
+                return
+            }
+        }
+    }
+    if s.selected_row > 0 {
+        s.selected_row = s.selected_row - 1
+        if s.tab is .Tasks { s.detail_scroll = 0 }
+    }
+}
+
+priv fn draw_filters_bar(s: AppState, mut v: tui.View<Msg>, th: tui.Theme) {
+    let border_c = if s.search_mode || s.focus is .Filters { th.warn.foreground } else { th.accent.foreground }
+    v.col(tui.Box { width: .Fill, border: .Single, border_color: border_c, padding: tui.Insets.x(1), gap: 0 }) { mut v =>
+        v.row(tui.Box { width: .Fill, gap: 2 }) { mut v =>
+            v.text("Filters", tui.TextOptions { bold: true, foreground: border_c })
+            let q_lbl = if s.search_mode { "Search: ${s.search_query}_" }
+                else if s.search_query.len() > 0 { "Search: ${s.search_query}" }
+                else { "Search:" }
+            v.text_untrusted(q_lbl, tui.TextOptions { bold: s.search_mode })
+            v.on_click(.StartSearch)
+            if s.tab is .Tasks {
+                let s_lbl = if s.filter_status.len() > 0 { "Status: ${s.filter_status} ▼" } else { "Status: All ▼" }
+                v.text_untrusted(s_lbl, tui.TextOptions { bold: s.filter_status.len() > 0 })
+                v.on_click(.OpenFilter(.Status))
+            }
+            let t_lbl = if s.filter_type.len() > 0 { "Type: ${s.filter_type} ▼" } else { "Type: All ▼" }
+            v.text_untrusted(t_lbl, tui.TextOptions { bold: s.filter_type.len() > 0 })
+            v.on_click(.OpenFilter(.Type))
+            let p_lbl = if s.filter_priority.len() > 0 { "Priority: ${s.filter_priority} ▼" } else { "Priority: All ▼" }
+            v.text_untrusted(p_lbl, tui.TextOptions { bold: s.filter_priority.len() > 0 })
+            v.on_click(.OpenFilter(.Priority))
+            let m_lbl = if s.filter_milestone.len() > 0 { "Milestone: ${s.filter_milestone} ▼" } else { "Milestone: All ▼" }
+            v.text_untrusted(m_lbl, tui.TextOptions { bold: s.filter_milestone.len() > 0 })
+            v.on_click(.OpenFilter(.Milestone))
+            let l_lbl = if s.filter_label.len() > 0 { "Labels: ${s.filter_label} ▼" } else { "Labels: All ▼" }
+            v.text_untrusted(l_lbl, tui.TextOptions { bold: s.filter_label.len() > 0 })
+            v.on_click(.OpenFilter(.Labels))
+        }
+    }
+}
+
+priv fn draw_board_column(s: AppState, mut v: tui.View<Msg>, th: tui.Theme, ci: u64, st_name: str, row_vis: u64) {
+    let idxs = column_task_indices(s, st_name)
+    let is_col_sel = ci == s.selected_col && !(s.focus is .Filters)
+    let border_c = if is_col_sel { th.warn.foreground } else { th.border }
+    let win = scroll_window(idxs.len(), if is_col_sel { s.selected_row } else { 0u64 }, row_vis)
+    v.col(tui.Box { width: .Fill, height: .Fill, border: .Single, border_color: border_c, padding: tui.Insets.x(1), gap: 0 }) { mut v =>
+        let ico = status_icon(st_name, s.statuses.view_of())
+        let ico_c = status_ink(st_name, s.statuses.view_of(), th).foreground
+        v.rich { mut v =>
+            v.span(ico, tui.Style { foreground: ico_c, bold: true })
+            v.span(" ${st_name} (${std.text.show(idxs.len())})", tui.Style { foreground: th.title.foreground, bold: true })
+        }
+        v.on_click(.SelectCol(ci))
+        for ri in win.0..win.1 {
+            let t = s.tasks[idxs[ri]]
+            let is_sel = is_col_sel && ri == s.selected_row
+            let is_moving = s.move_active && std.text.eq_ignore_ascii_case(t.id, s.move_task_id)
+            let row_txt = if is_moving {
+                "► ${t.id} - ${single_line(t.title)}"
+            } else {
+                "${t.id} - ${single_line(t.title)}"
+            }
+            let opts = if is_moving {
+                tui.TextOptions { foreground: th.accent.foreground, reverse: true }
+            } else {
+                tui.TextOptions { reverse: is_sel, bold: is_sel }
+            }
+            v.text_untrusted(row_txt, opts)
+            v.on_click(.SelectBoardItem(ci, ri))
+        }
+    }
+}
+
+priv fn draw_task_details_body(s: AppState, mut v: tui.View<Msg>, th: tui.Theme, t: backlog_blood.types.Task, max_vis: u64) {
+    let ico = status_icon(t.status, s.statuses.view_of())
+    let ico_c = status_ink(t.status, s.statuses.view_of(), th).foreground
+    v.rich { mut v =>
+        v.span("${ico} ${t.status}", tui.Style { foreground: ico_c, bold: true })
+        v.span("  ${t.id} - ${single_line(t.title)}", tui.Style { foreground: th.title.foreground, bold: true })
+    }
+    v.divider(foreground: th.border, border: .Single)
+
+    let lines_txt: Vec<str> = []
+    let lines_hdr: Vec<bool> = []
+    lines_txt.push("Details")
+    lines_hdr.push(true)
+    if t.created_date.len() > 0 {
+        lines_txt.push("Created: ${t.created_date}")
+        lines_hdr.push(false)
+    }
+    if t.updated_date is .Some(ud) {
+        lines_txt.push("Updated: ${ud}")
+        lines_hdr.push(false)
+    }
+    if t.priority is .Some(pr) {
+        lines_txt.push("Priority: ${pr} ${priority_marker(.Some(pr.clone()))}")
+        lines_hdr.push(false)
+    }
+    if t.labels.len() > 0 {
+        lines_txt.push("Labels: ${std.text.join(t.labels.clone(), ", ")}")
+        lines_hdr.push(false)
+    }
+    if t.milestone is .Some(ms) {
+        lines_txt.push("Milestone: ${ms}")
+        lines_hdr.push(false)
+    }
+    if t.assignee.len() > 0 {
+        lines_txt.push("Assignee: ${std.text.join(t.assignee.clone(), ", ")}")
+        lines_hdr.push(false)
+    }
+    if t.due_date is .Some(dd) {
+        lines_txt.push("Due: ${dd}")
+        lines_hdr.push(false)
+    }
+    if t.dependencies.len() > 0 {
+        lines_txt.push("Depends on: ${std.text.join(t.dependencies.clone(), ", ")}")
+        lines_hdr.push(false)
+    }
+
+    lines_txt.push("")
+    lines_hdr.push(false)
+    lines_txt.push("Description")
+    lines_hdr.push(true)
+    let dtxt = t.description.trim()
+    if dtxt.len() == 0 {
+        lines_txt.push("(no description)")
+        lines_hdr.push(false)
+    } else {
+        for ln in dtxt.lines() {
+            lines_txt.push(ln.clone())
+            lines_hdr.push(false)
+        }
+    }
+
+    if t.acceptance_criteria.len() > 0 {
+        lines_txt.push("")
+        lines_hdr.push(false)
+        lines_txt.push("Acceptance Criteria")
+        lines_hdr.push(true)
+        for ac in t.acceptance_criteria {
+            let mark = if ac.checked { "[x]" } else { "[ ]" }
+            lines_txt.push("${mark} #${std.text.show(ac.index)} ${single_line(ac.text)}")
+            lines_hdr.push(false)
+        }
+    }
+
+    if t.definition_of_done.len() > 0 {
+        lines_txt.push("")
+        lines_hdr.push(false)
+        lines_txt.push("Definition of Done")
+        lines_hdr.push(true)
+        for dod in t.definition_of_done {
+            let mark = if dod.checked { "[x]" } else { "[ ]" }
+            lines_txt.push("${mark} #${std.text.show(dod.index)} ${single_line(dod.text)}")
+            lines_hdr.push(false)
+        }
+    }
+
+    if t.implementation_plan is .Some(plan) {
+        lines_txt.push("")
+        lines_hdr.push(false)
+        lines_txt.push("Implementation Plan")
+        lines_hdr.push(true)
+        for ln in plan.lines() {
+            lines_txt.push(ln.clone())
+            lines_hdr.push(false)
+        }
+    }
+
+    if t.implementation_notes is .Some(notes) {
+        lines_txt.push("")
+        lines_hdr.push(false)
+        lines_txt.push("Implementation Notes")
+        lines_hdr.push(true)
+        for ln in notes.lines() {
+            lines_txt.push(ln.clone())
+            lines_hdr.push(false)
+        }
+    }
+
+    if t.final_summary is .Some(fs) {
+        lines_txt.push("")
+        lines_hdr.push(false)
+        lines_txt.push("Final Summary")
+        lines_hdr.push(true)
+        for ln in fs.lines() {
+            lines_txt.push(ln.clone())
+            lines_hdr.push(false)
+        }
+    }
+
+    if t.questions.len() > 0 {
+        lines_txt.push("")
+        lines_hdr.push(false)
+        lines_txt.push("Questions & Answers (${std.text.show(t.questions.len())})")
+        lines_hdr.push(true)
+        for q in t.questions {
+            lines_txt.push("Q${std.text.show(q.index)}: ${single_line(q.body)}")
+            lines_hdr.push(false)
+            if q.answer is .Some(ans) {
+                lines_txt.push("  A: ${single_line(ans.body)}")
+                lines_hdr.push(false)
+            }
+        }
+    }
+
+    let total_l = lines_txt.len()
+    let start = if total_l == 0 { 0u64 } else if s.detail_scroll >= total_l { total_l - 1 } else { s.detail_scroll }
+    let end = std.num.min(total_l, start + max_vis)
+    for li in start..end {
+        v.text_untrusted(lines_txt[li], tui.TextOptions { bold: lines_hdr[li], foreground: if lines_hdr[li] { th.accent.foreground } else { th.text.foreground } })
+    }
+}
+
+priv fn draw_overview(s: AppState, mut v: tui.View<Msg>, th: tui.Theme) {
+    v.col(tui.Box { width: .Fill, height: .Fill, gap: 0 }) { mut v =>
+        v.row(tui.Box { width: .Fill, justify: .Center, padding: tui.Insets { top: 0, right: 0, bottom: 1, left: 0 } }) { mut v =>
+            v.text_untrusted("${s.project_name} - Project Overview", tui.TextOptions { bold: true, foreground: th.title.foreground })
+        }
+        v.row(tui.Box { width: .Fill, height: .Fill, gap: 0 }) { mut v =>
+            // Top Left: Status Overview
+            v.col(tui.Box { width: .Percent { percent: 50 }, height: .Fill, border: .Single, border_color: th.border, padding: tui.Insets.x(1), gap: 0 }) { mut v =>
+                v.text("Status Overview", tui.TextOptions { bold: true })
+                let total = s.stats.active_tasks
+                for st in s.statuses {
+                    let cnt: u64 = 0
+                    for t in s.tasks {
+                        if std.text.eq_ignore_ascii_case(t.status, st) { cnt = cnt + 1 }
+                    }
+                    let pct = if total > 0 { (cnt * 100) / total } else { 0u64 }
+                    let ico = status_icon(st, s.statuses.view_of())
+                    v.text_untrusted("  ${ico} ${st}: ${std.text.show(cnt)} tasks (${std.text.show(pct)}%)")
+                }
+                v.text(" ")
+                v.text("  Total Tasks: ${std.text.show(s.stats.total_tasks)}", tui.TextOptions { foreground: th.accent.foreground })
+                v.text("  Completion: ${std.text.show(s.stats.completion_rate)}%", tui.TextOptions { foreground: th.ok.foreground })
+                if s.stats.draft_count > 0 {
+                    v.text("  Drafts: ${std.text.show(s.stats.draft_count)}", tui.TextOptions { foreground: th.warn.foreground })
+                }
+            }
+            // Top Right: Priority Breakdown
+            v.col(tui.Box { width: .Fill, height: .Fill, border: .Single, border_color: th.border, padding: tui.Insets.x(1), gap: 0 }) { mut v =>
+                v.text("Priority Breakdown", tui.TextOptions { bold: true })
+                let high: u64 = 0
+                let med: u64 = 0
+                let low: u64 = 0
+                let none_c: u64 = 0
+                for t in s.tasks {
+                    match t.priority {
+                        .Some(p) => {
+                            let l = std.text.ascii_lower_str(p.trim())
+                            if l == "high" { high = high + 1 }
+                            else if l == "medium" { med = med + 1 }
+                            else if l == "low" { low = low + 1 }
+                            else { none_c = none_c + 1 }
+                        }
+                        .None => none_c = none_c + 1,
+                    }
+                }
+                let denom = s.tasks.len()
+                if high > 0 {
+                    let pct = if denom > 0 { (high * 100) / denom } else { 0u64 }
+                    v.text("  High: ${std.text.show(high)} tasks (${std.text.show(pct)}%)", tui.TextOptions { foreground: th.danger.foreground })
+                }
+                if med > 0 {
+                    let pct = if denom > 0 { (med * 100) / denom } else { 0u64 }
+                    v.text("  Medium: ${std.text.show(med)} tasks (${std.text.show(pct)}%)", tui.TextOptions { foreground: th.warn.foreground })
+                }
+                if low > 0 {
+                    let pct = if denom > 0 { (low * 100) / denom } else { 0u64 }
+                    v.text("  Low: ${std.text.show(low)} tasks (${std.text.show(pct)}%)", tui.TextOptions { foreground: th.ok.foreground })
+                }
+                if none_c > 0 {
+                    let pct = if denom > 0 { (none_c * 100) / denom } else { 0u64 }
+                    v.text("  No Priority: ${std.text.show(none_c)} tasks (${std.text.show(pct)}%)", tui.TextOptions { dim: true })
+                }
+            }
+        }
+        v.row(tui.Box { width: .Fill, height: .Fill, gap: 0 }) { mut v =>
+            // Bottom Left: Recent Activity
+            v.col(tui.Box { width: .Percent { percent: 50 }, height: .Fill, border: .Single, border_color: th.border, padding: tui.Insets.x(1), gap: 0 }) { mut v =>
+                v.text("Recent Activity", tui.TextOptions { bold: true })
+                v.text("Recently Created:", tui.TextOptions { bold: true })
+                let c_show = std.num.min(3u64, s.tasks.len())
+                if c_show == 0 {
+                    v.text("  No tasks created in the last 7 days", tui.TextOptions { dim: true })
+                } else {
+                    for i in 0..c_show {
+                        let t = s.tasks[s.tasks.len() - 1 - i]
+                        v.text_untrusted("  ${t.id} - ${single_line(t.title)}")
+                    }
+                }
+                v.text("Recently Updated:", tui.TextOptions { bold: true })
+                if c_show == 0 {
+                    v.text("  No tasks updated in the last 7 days", tui.TextOptions { dim: true })
+                } else {
+                    for i in 0..c_show {
+                        let t = s.tasks[i]
+                        v.text_untrusted("  ${t.id} - ${single_line(t.title)}")
+                    }
+                }
+            }
+            // Bottom Right: Project Health
+            v.col(tui.Box { width: .Fill, height: .Fill, border: .Single, border_color: th.border, padding: tui.Insets.x(1), gap: 0 }) { mut v =>
+                v.text("Project Health", tui.TextOptions { bold: true })
+                v.text("Blocked Tasks: ${std.text.show(s.stats.blocked_tasks)}")
+                v.text("Overdue Tasks: ${std.text.show(s.stats.overdue_tasks)}")
+                v.text("Docs: ${std.text.show(s.stats.doc_count)} | Decisions: ${std.text.show(s.stats.decision_count)}")
+                v.text("Milestones: ${std.text.show(s.milestones.len())}")
+            }
+        }
+        v.row(tui.Box { width: .Fill, justify: .Center }) { mut v =>
+            v.text("Press q or Esc to exit", tui.TextOptions { dim: true })
+        }
+    }
+}
+
+priv fn draw_footer(s: AppState, mut v: tui.View<Msg>, th: tui.Theme) {
+    if s.transient_notice.len() > 0 {
+        v.text_untrusted(" ${s.transient_notice}", tui.TextOptions { foreground: th.warn.foreground })
+        return
+    }
+    let key_st = tui.Style { foreground: th.accent.foreground, bold: true }
+    let txt_st = tui.Style { foreground: th.text.foreground }
+    if s.tab is .Board && s.move_active {
+        v.rich { mut v =>
+            v.span(" ", txt_st)
+            v.span("[←→]", key_st); v.span(" Column | ", txt_st)
+            v.span("[↑↓]", key_st); v.span(" Position | ", txt_st)
+            v.span("[Enter/M]", key_st); v.span(" Confirm | ", txt_st)
+            v.span("[Esc]", key_st); v.span(" Cancel", txt_st)
+        }
+    } else if s.tab is .Tasks {
+        v.rich { mut v =>
+            v.span(" ", txt_st)
+            v.span("[Tab]", key_st); v.span(" View | ", txt_st)
+            v.span("[/]", key_st); v.span(" Search | ", txt_st)
+            v.span("[S/T/P/I/L]", key_st); v.span(" Filter | ", txt_st)
+            v.span("[U]", key_st); v.span(" Needs feedback | ", txt_st)
+            v.span("[W]", key_st); v.span(" Questions | ", txt_st)
+            v.span("[↑↓]", key_st); v.span(" Nav | ", txt_st)
+            v.span("[E/A]", key_st); v.span(" Edit/Arch | ", txt_st)
+            v.span("[Y]", key_st); v.span(" Yank | ", txt_st)
+            v.span("[?]", key_st); v.span(" Help | ", txt_st)
+            v.span("[q]", key_st); v.span(" Quit", txt_st)
+        }
+    } else {
+        v.rich { mut v =>
+            v.span(" ", txt_st)
+            v.span("[Tab]", key_st); v.span(" View | ", txt_st)
+            v.span("[N]", key_st); v.span(" New | ", txt_st)
+            v.span("[/]", key_st); v.span(" Search | ", txt_st)
+            v.span("[T/P/I/F/U]", key_st); v.span(" Filter | ", txt_st)
+            v.span("[←→/↑↓]", key_st); v.span(" Nav | ", txt_st)
+            v.span("[Enter]", key_st); v.span(" Details | ", txt_st)
+            v.span("[E/M/A]", key_st); v.span(" Edit/Move/Arch | ", txt_st)
+            v.span("[Y]", key_st); v.span(" Yank | ", txt_st)
+            v.span("[?]", key_st); v.span(" Help | ", txt_st)
+            v.span("[q]", key_st); v.span(" Quit", txt_st)
+        }
+    }
+}
+
+priv fn draw_overlays(s: AppState, mut v: tui.View<Msg>, th: tui.Theme, vh: u64) {
+    match s.overlay {
+        .TaskPopup => {
+            if selected_task_index(s) is .Some(idx) {
+                let t = s.tasks[idx]
+                let max_vis = if vh > 9 { vh - 9 } else { 10u64 }
+                v.overlay("task-popup", tui.Overlay {
+                    width: .Percent { percent: 85 },
+                    height: .Percent { percent: 85 },
+                    border: .Single,
+                    border_color: th.accent.foreground,
+                    background: th.overlay,
+                    padding: tui.Insets.x(1),
+                }) { mut v =>
+                    draw_task_details_body(s, mut v, th, t, max_vis)
+                }
+            }
+        }
+        .HelpPopup => {
+            v.overlay("help-popup", tui.Overlay {
+                width: .Fixed { cells: 62 },
+                height: .Hug,
+                border: .Single,
+                border_color: th.accent.foreground,
+                background: th.overlay,
+                padding: tui.Insets.x(1),
+            }) { mut v =>
+                v.text("Keyboard Shortcuts", tui.TextOptions { bold: true, foreground: th.title.foreground })
+                v.divider(foreground: th.border, border: .Single)
+                let ks = tui.Style { foreground: th.accent.foreground, bold: true }
+                let ds = tui.Style { foreground: th.text.foreground }
+                if s.tab is .Tasks {
+                    v.rich { mut v => v.span("[  Tab]", ks); v.span(" Switch View (Kanban/List)", ds) }
+                    v.rich { mut v => v.span("[    /]", ks); v.span(" Search tasks", ds) }
+                    v.rich { mut v => v.span("[    S]", ks); v.span(" Filter by Status", ds) }
+                    v.rich { mut v => v.span("[    T]", ks); v.span(" Filter by Type", ds) }
+                    v.rich { mut v => v.span("[    P]", ks); v.span(" Filter by Priority", ds) }
+                    v.rich { mut v => v.span("[    I]", ks); v.span(" Filter by Milestone", ds) }
+                    v.rich { mut v => v.span("[    L]", ks); v.span(" Filter by Labels", ds) }
+                    v.rich { mut v => v.span("[    U]", ks); v.span(" Toggle Needs feedback", ds) }
+                    v.rich { mut v => v.span("[   ↑↓]", ks); v.span(" Navigate tasks", ds) }
+                    v.rich { mut v => v.span("[   ←→]", ks); v.span(" Switch between list and details", ds) }
+                    v.rich { mut v => v.span("[Enter]", ks); v.span(" Focus task details", ds) }
+                    v.rich { mut v => v.span("[    W]", ks); v.span(" Ask or answer a task question", ds) }
+                    v.rich { mut v => v.span("[    E]", ks); v.span(" Edit task", ds) }
+                    v.rich { mut v => v.span("[    A]", ks); v.span(" Archive task", ds) }
+                    v.rich { mut v => v.span("[    Y]", ks); v.span(" Yank (Copy) task ID", ds) }
+                    v.rich { mut v => v.span("[    ?]", ks); v.span(" Show this help menu", ds) }
+                    v.rich { mut v => v.span("[q/Esc]", ks); v.span(" Quit / Close", ds) }
+                } else {
+                    v.rich { mut v => v.span("[  Tab]", ks); v.span(" Switch View (Kanban/List)", ds) }
+                    v.rich { mut v => v.span("[    N]", ks); v.span(" Create a task", ds) }
+                    v.rich { mut v => v.span("[    /]", ks); v.span(" Search tasks", ds) }
+                    v.rich { mut v => v.span("[    T]", ks); v.span(" Filter by Type", ds) }
+                    v.rich { mut v => v.span("[    P]", ks); v.span(" Filter by Priority", ds) }
+                    v.rich { mut v => v.span("[    I]", ks); v.span(" Filter by Milestone", ds) }
+                    v.rich { mut v => v.span("[    F]", ks); v.span(" Filter by Labels", ds) }
+                    v.rich { mut v => v.span("[    U]", ks); v.span(" Filter by Needs feedback", ds) }
+                    v.rich { mut v => v.span("[   ←→]", ks); v.span(" Navigate columns", ds) }
+                    v.rich { mut v => v.span("[   ↑↓]", ks); v.span(" Navigate tasks", ds) }
+                    v.rich { mut v => v.span("[Enter]", ks); v.span(" View task details", ds) }
+                    v.rich { mut v => v.span("[    E]", ks); v.span(" Edit task", ds) }
+                    v.rich { mut v => v.span("[    M]", ks); v.span(" Move task (arrows + Enter)", ds) }
+                    v.rich { mut v => v.span("[    A]", ks); v.span(" Archive task", ds) }
+                    v.rich { mut v => v.span("[    Y]", ks); v.span(" Yank (Copy) task ID", ds) }
+                    v.rich { mut v => v.span("[    H]", ks); v.span(" Hide/show empty columns", ds) }
+                    v.rich { mut v => v.span("[    ?]", ks); v.span(" Show this help menu", ds) }
+                    v.rich { mut v => v.span("[q/Esc]", ks); v.span(" Quit / Close", ds) }
+                }
+                v.divider(foreground: th.border, border: .Single)
+                v.text("[Esc/q] Close Help", tui.TextOptions { dim: true })
+            }
+        }
+        .FilterPopup => {
+            let f_title = match s.filter_field {
+                .Status => "Status Filter",
+                .Type => "Task Type Filter",
+                .Priority => "Priority Filter",
+                .Milestone => "Milestone Filter",
+                .Labels => "Label Filter",
+                .None => "Filter",
+            }
+            v.overlay("filter-popup", tui.Overlay {
+                width: .Fixed { cells: 44 },
+                height: .Hug,
+                max_height: 18,
+                border: .Single,
+                border_color: th.accent.foreground,
+                background: th.overlay,
+                padding: tui.Insets.x(1),
+            }) { mut v =>
+                v.text(f_title, tui.TextOptions { bold: true, foreground: th.title.foreground })
+                v.divider(foreground: th.border, border: .Single)
+                let win = scroll_window(s.filter_choices.len(), s.filter_cursor, 12u64)
+                for ci in win.0..win.1 {
+                    let sel = ci == s.filter_cursor
+                    v.text_untrusted(s.filter_choices[ci], tui.TextOptions { reverse: sel, bold: sel })
+                    v.on_click(.PickFilterChoice(ci))
+                }
+                v.divider(foreground: th.border, border: .Single)
+                v.text("[↑↓] Move | [Enter] Select | [Esc] Cancel", tui.TextOptions { dim: true })
+            }
+        }
+        .NewTask | .EditTask => {
+            let heading = if s.overlay is .EditTask { "Edit Task ${s.composer_task_id}" } else { "New Task" }
+            v.overlay("composer-popup", tui.Overlay {
+                width: .Fixed { cells: 68 },
+                height: .Hug,
+                border: .Single,
+                border_color: th.accent.foreground,
+                background: th.overlay,
+                padding: tui.Insets.x(1),
+            }) { mut v =>
+                v.text_untrusted(heading, tui.TextOptions { bold: true, foreground: th.title.foreground })
+                v.divider(foreground: th.border, border: .Single)
+                let f0 = s.composer_field == 0
+                let f1 = s.composer_field == 1
+                let f2 = s.composer_field == 2
+                let f3 = s.composer_field == 3
+                v.text_untrusted("Title: ${s.composer_title}${if f0 { "_" } else { "" }}", tui.TextOptions { bold: f0, reverse: f0 })
+                v.text_untrusted("Description: ${s.composer_desc}${if f1 { "_" } else { "" }}", tui.TextOptions { bold: f1, reverse: f1 })
+                v.text_untrusted("Status: ${s.composer_status} (←→/Space to cycle)", tui.TextOptions { bold: f2, reverse: f2 })
+                v.text_untrusted("Priority: ${if s.composer_priority.len() > 0 { s.composer_priority } else { "none" }} (←→/Space to cycle)", tui.TextOptions { bold: f3, reverse: f3 })
+                v.divider(foreground: th.border, border: .Single)
+                v.text("[Tab] Next field | [Enter] Save | [Esc] Cancel", tui.TextOptions { dim: true })
+            }
+        }
+        .ConfirmArchive => {
+            let tid = match selected_task_index(s) { .Some(i) => s.tasks[i].id.clone(), .None => "" }
+            v.overlay("confirm-archive", tui.Overlay {
+                width: .Fixed { cells: 46 },
+                height: .Hug,
+                border: .Single,
+                border_color: th.warn.foreground,
+                background: th.overlay,
+                padding: tui.Insets.x(1),
+            }) { mut v =>
+                v.text("Archive Task", tui.TextOptions { bold: true, foreground: th.title.foreground })
+                v.divider(foreground: th.border, border: .Single)
+                v.text_untrusted("Archive ${tid}?")
+                v.row(tui.Box { width: .Fill, gap: 3, padding: tui.Insets { top: 1, right: 0, bottom: 0, left: 0 } }) { mut v =>
+                    v.text("[Enter/y] Archive", tui.TextOptions { bold: true, foreground: th.warn.foreground })
+                    v.on_click(.ConfirmArchive)
+                    v.text("[Esc/n] Cancel", tui.TextOptions { dim: true })
+                    v.on_click(.CancelArchive)
+                }
+            }
+        }
+        .QuestionsPopup => {
+            v.overlay("questions-popup", tui.Overlay {
+                width: .Fixed { cells: 68 },
+                height: .Hug,
+                max_height: 20,
+                border: .Single,
+                border_color: th.accent.foreground,
+                background: th.overlay,
+                padding: tui.Insets.x(1),
+            }) { mut v =>
+                v.text("Task Questions", tui.TextOptions { bold: true, foreground: th.title.foreground })
+                v.divider(foreground: th.border, border: .Single)
+                if selected_task_index(s) is .Some(idx) {
+                    let t = s.tasks[idx]
+                    if t.questions.len() == 0 {
+                        v.text("No questions yet.", tui.TextOptions { dim: true })
+                    } else {
+                        for q in t.questions {
+                            v.text_untrusted("Q${std.text.show(q.index)}: ${single_line(q.body)}")
+                            if q.answer is .Some(ans) {
+                                v.text_untrusted("  A: ${single_line(ans.body)}", tui.TextOptions { dim: true })
+                            }
+                        }
+                    }
+                }
+                v.divider(foreground: th.border, border: .Single)
+                let prompt = if s.questions_answer_idx > 0 {
+                    "Answer Q${std.text.show(s.questions_answer_idx)}: ${s.questions_input}_"
+                } else {
+                    "Ask: ${s.questions_input}_"
+                }
+                v.text_untrusted(prompt, tui.TextOptions { bold: true })
+                v.text("[Enter] Submit | [Esc] Cancel", tui.TextOptions { dim: true })
+            }
+        }
+        .None => {}
+    }
+}
+
+pub fn draw_app(mut s: AppState, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let vh = v.height().to_u64()
+
+    if s.tab is .Overview {
+        draw_overview(s, mut v, th)
+        return
+    }
+
+    v.col(tui.Box { width: .Fill, height: .Fill, gap: 0 }) { mut v =>
+        draw_filters_bar(s, mut v, th)
+
+        match s.tab {
+            .Board => {
+                let rows = arranged_rows(s)
+                let usable = if vh > 4 { vh - 4 } else { 10u64 }
+                let row_vis = if rows.len() > 1 {
+                    let per = usable / rows.len()
+                    if per > 3 { per - 3 } else { 2u64 }
+                } else {
+                    if usable > 3 { usable - 3 } else { 10u64 }
+                }
+                let col_cursor: u64 = 0
+                for row_cols in rows {
+                    v.row(tui.Box { width: .Fill, height: .Fill, gap: 0 }) { mut v =>
+                        for name in row_cols {
+                            draw_board_column(s, mut v, th, col_cursor, name.clone(), row_vis)
+                            col_cursor = col_cursor + 1
+                        }
+                    }
+                }
+            }
+            .Tasks => {
+                let idxs = list_task_indices(s)
+                let list_vis = if vh > 7 { vh - 7 } else { 12u64 }
+                let win = scroll_window(idxs.len(), s.selected_row, list_vis)
+                let list_border = if s.focus is .List { th.warn.foreground } else { th.border }
+                let detail_border = if s.focus is .Detail { th.warn.foreground } else { th.border }
+                let list_title = if s.filter_needs_feedback {
+                    "Needs feedback (${std.text.show(idxs.len())})"
+                } else {
+                    "Tasks (${std.text.show(idxs.len())})"
+                }
+                v.row(tui.Box { width: .Fill, height: .Fill, gap: 0 }) { mut v =>
+                    v.col(tui.Box { width: .Percent { percent: 40 }, height: .Fill, border: .Single, border_color: list_border, padding: tui.Insets.x(1), gap: 0 }) { mut v =>
+                        v.text(list_title, tui.TextOptions { bold: true })
+                        v.on_click(.FocusListPane)
+                        for ri in win.0..win.1 {
+                            let t = s.tasks[idxs[ri]]
+                            let is_sel = ri == s.selected_row
+                            let ico = status_icon(t.status, s.statuses.view_of())
+                            let pm = priority_marker(t.priority)
+                            if is_sel {
+                                v.text_untrusted("${ico} ${t.status}  ${t.id} ${pm} ${single_line(t.title)}", tui.TextOptions { reverse: true, bold: true })
+                            } else {
+                                let ico_c = status_ink(t.status, s.statuses.view_of(), th).foreground
+                                let pm_c = priority_ink(t.priority, th).foreground
+                                v.rich { mut v =>
+                                    v.span("${ico} ${t.status}", tui.Style { foreground: ico_c })
+                                    v.span("  ${t.id} ", tui.Style { bold: true })
+                                    v.span(pm, tui.Style { foreground: pm_c })
+                                    v.span(" ${single_line(t.title)}", tui.Style { foreground: th.text.foreground })
+                                }
+                            }
+                            v.on_click(.SelectTaskRow(ri))
+                        }
+                        if idxs.len() == 0 {
+                            v.text("No matching tasks", tui.TextOptions { dim: true })
+                        }
+                    }
+                    v.col(tui.Box { width: .Fill, height: .Fill, border: .Single, border_color: detail_border, padding: tui.Insets.x(1), gap: 0 }) { mut v =>
+                        v.text("Details", tui.TextOptions { bold: true })
+                        v.on_click(.FocusDetailPane)
+                        if selected_task_index(s) is .Some(idx) {
+                            draw_task_details_body(s, mut v, th, s.tasks[idx], list_vis)
+                        } else {
+                            v.text("No task selected", tui.TextOptions { dim: true })
+                        }
+                    }
+                }
+            }
+            .Overview => {}
+        }
+
+        draw_footer(s, mut v, th)
+        draw_overlays(s, mut v, th, vh)
+    }
+}
+
+pub fn handle_msg(mut s: AppState, move msg: Msg) -> tui.Action needs { std.sys.Fs, std.sys.Clock } {
+    s.transient_notice = ""
+    match msg {
+        .SelectCol(ci) => {
+            s.selected_col = ci
+            s.selected_row = 0
+            s.focus = .Board
+            clamp_selection(mut s)
+            .Redraw
+        }
+        .SelectBoardItem(ci, ri) => {
+            s.focus = .Board
+            if s.selected_col == ci && s.selected_row == ri && s.last_click_col == ci && s.last_click_row == ri {
+                s.overlay = .TaskPopup
+                s.detail_scroll = 0
+            } else {
+                s.selected_col = ci
+                s.selected_row = ri
+                s.last_click_col = ci
+                s.last_click_row = ri
+            }
+            .Redraw
+        }
+        .SelectTaskRow(ri) => {
+            s.focus = .List
+            if s.selected_row != ri {
+                s.selected_row = ri
+                s.detail_scroll = 0
+            }
+            .Redraw
+        }
+        .FocusListPane => { s.focus = .List; .Redraw }
+        .FocusDetailPane => { s.focus = .Detail; .Redraw }
+        .StartSearch => { s.search_mode = true; s.focus = .Filters; .Redraw }
+        .OpenFilter(f) => { open_filter_popup(mut s, f); .Redraw }
+        .PickFilterChoice(ci) => { apply_filter_choice(mut s, ci); .Redraw }
+        .CloseOverlay => { s.overlay = .None; .Redraw }
+        .ConfirmArchive => { archive_selected_disk(mut s); .Redraw }
+        .CancelArchive => { s.overlay = .None; .Redraw }
+        .None => .None,
+    }
+}
+
+priv fn toggle_board_tasks(mut s: AppState) {
+    if s.tab is .Board {
+        s.tab = .Tasks
+        s.focus = .List
+        s.selected_row = 0
+        s.detail_scroll = 0
+        clamp_selection(mut s)
+    } else if s.tab is .Tasks {
+        s.tab = .Board
+        s.focus = .Board
+        s.selected_row = 0
+        s.detail_scroll = 0
+        clamp_selection(mut s)
+    }
+}
+
+pub fn handle_key_pure(mut s: AppState, code: u32) -> tui.Action {
+    let is_enter = code == 13 || code == terminal.KEY_ENTER
+    let is_esc = code == 27 || code == terminal.KEY_ESCAPE
+    let is_bs = code == 8 || code == 127 || code == terminal.KEY_BACKSPACE
+    let is_tab = code == 9 || code == terminal.KEY_TAB
+
+    if s.tab is .Overview {
+        if code == 113 || is_esc { return .Quit }
+        return .None
+    }
+
+    s.transient_notice = ""
+
+    if s.search_mode {
+        if is_esc {
+            s.search_mode = false
+            s.search_query = ""
+            s.focus = if s.tab is .Board { .Board } else { .List }
+            clamp_selection(mut s)
+            return .Redraw
+        }
+        if is_enter {
+            s.search_mode = false
+            s.focus = if s.tab is .Board { .Board } else { .List }
+            clamp_selection(mut s)
+            return .Redraw
+        }
+        if is_bs { s.search_query = pop_last_char(s.search_query); s.selected_row = 0; return .Redraw }
+        if code >= 32 && code <= 126 { s.search_query = append_ascii(s.search_query, code); s.selected_row = 0; return .Redraw }
+        return .None
+    }
+
+    match s.overlay {
+        .HelpPopup => {
+            if is_esc || code == 113 || code == 81 || code == 63 {
+                s.overlay = .None
+                return .Redraw
+            }
+            return .None
+        }
+        .FilterPopup => {
+            if is_esc { s.overlay = .None; s.filter_field = .None; return .Redraw }
+            if is_enter { apply_filter_choice(mut s, s.filter_cursor); return .Redraw }
+            if code == 106 || code == terminal.KEY_DOWN { move_selection_down(mut s); return .Redraw }
+            if code == 107 || code == terminal.KEY_UP { move_selection_up(mut s); return .Redraw }
+            return .None
+        }
+        .ConfirmArchive => {
+            if is_esc || code == 110 || code == 78 { s.overlay = .None; return .Redraw }
+            if is_enter || code == 121 || code == 89 { s.overlay = .None; return .Redraw }
+            return .None
+        }
+        .NewTask | .EditTask => {
+            if is_esc { s.overlay = .None; return .Redraw }
+            if is_tab { s.composer_field = (s.composer_field + 1) % 4; return .Redraw }
+            if s.composer_field == 2 {
+                if code == 32 || code == terminal.KEY_RIGHT || code == terminal.KEY_LEFT || code == 108 || code == 104 {
+                    cycle_composer_status(mut s); return .Redraw
+                }
+            } else if s.composer_field == 3 {
+                if code == 32 || code == terminal.KEY_RIGHT || code == terminal.KEY_LEFT || code == 108 || code == 104 {
+                    cycle_composer_priority(mut s); return .Redraw
+                }
+            } else if s.composer_field == 0 {
+                if is_bs { s.composer_title = pop_last_char(s.composer_title); return .Redraw }
+                if code >= 32 && code <= 126 { s.composer_title = append_ascii(s.composer_title, code); return .Redraw }
+            } else if s.composer_field == 1 {
+                if is_bs { s.composer_desc = pop_last_char(s.composer_desc); return .Redraw }
+                if code >= 32 && code <= 126 { s.composer_desc = append_ascii(s.composer_desc, code); return .Redraw }
+            }
+            return .None
+        }
+        .QuestionsPopup => {
+            if is_esc { s.overlay = .None; s.questions_input = ""; return .Redraw }
+            if is_bs { s.questions_input = pop_last_char(s.questions_input); return .Redraw }
+            if code >= 32 && code <= 126 { s.questions_input = append_ascii(s.questions_input, code); return .Redraw }
+            return .None
+        }
+        .TaskPopup => {
+            if is_esc || code == 113 || code == 81 { s.overlay = .None; s.detail_scroll = 0; return .Redraw }
+            if code == 106 || code == terminal.KEY_DOWN { s.detail_scroll = s.detail_scroll + 1; return .Redraw }
+            if code == 107 || code == terminal.KEY_UP { if s.detail_scroll > 0 { s.detail_scroll = s.detail_scroll - 1 }; return .Redraw }
+            if code == terminal.KEY_PAGE_DOWN { s.detail_scroll = s.detail_scroll + 8; return .Redraw }
+            if code == terminal.KEY_PAGE_UP { s.detail_scroll = if s.detail_scroll > 8 { s.detail_scroll - 8 } else { 0u64 }; return .Redraw }
+            if code == terminal.KEY_HOME { s.detail_scroll = 0; return .Redraw }
+            if code == 101 || code == 69 { open_edit_task_overlay(mut s); return .Redraw }
+            if code == 97 || code == 65 { s.overlay = .ConfirmArchive; return .Redraw }
+            if code == 121 || code == 89 {
+                if selected_task_index(s) is .Some(i) {
+                    s.transient_notice = "Copied ${s.tasks[i].id} to clipboard"
+                    return .Redraw
+                }
+            }
+            return .None
+        }
+        .None => {}
+    }
+
+    if s.move_active {
+        if is_esc { cancel_move_mode(mut s); return .Redraw }
+        if is_enter || code == 109 || code == 77 { commit_move_pure(mut s); return .Redraw }
+        if code == 106 || code == terminal.KEY_DOWN { move_selection_down(mut s); return .Redraw }
+        if code == 107 || code == terminal.KEY_UP { move_selection_up(mut s); return .Redraw }
+        if code == 104 || code == terminal.KEY_LEFT {
+            let cols = visible_board_columns(s)
+            if s.selected_col > 0 {
+                s.selected_col = s.selected_col - 1
+                s.move_target_status = cols[s.selected_col].clone()
+                let m = move_mode_base_len(s, s.move_target_status)
+                if s.move_target_idx > m { s.move_target_idx = m }
+                s.selected_row = s.move_target_idx
+            }
+            return .Redraw
+        }
+        if code == 108 || code == terminal.KEY_RIGHT {
+            let cols = visible_board_columns(s)
+            if s.selected_col + 1 < cols.len() {
+                s.selected_col = s.selected_col + 1
+                s.move_target_status = cols[s.selected_col].clone()
+                let m = move_mode_base_len(s, s.move_target_status)
+                if s.move_target_idx > m { s.move_target_idx = m }
+                s.selected_row = s.move_target_idx
+            }
+            return .Redraw
+        }
+        return .None
+    }
+
+    if code == 113 { return .Quit } // 'q'
+    if is_tab { toggle_board_tasks(mut s); return .Redraw }
+    if code == 47 { s.search_mode = true; s.focus = .Filters; return .Redraw } // '/'
+    if code == 63 { s.overlay = .HelpPopup; return .Redraw } // '?'
+    if code == 117 || code == 85 { // 'u' / 'U' needs feedback toggle
+        s.filter_needs_feedback = !s.filter_needs_feedback
+        s.selected_row = 0
+        s.detail_scroll = 0
+        clamp_selection(mut s)
+        return .Redraw
+    }
+    if code == 121 || code == 89 { // 'y' / 'Y' yank ID
+        if selected_task_index(s) is .Some(i) {
+            s.transient_notice = "Copied ${s.tasks[i].id} to clipboard"
+            return .Redraw
+        }
+        return .None
+    }
+    if code == 101 || code == 69 { open_edit_task_overlay(mut s); return .Redraw } // 'e' / 'E'
+    if code == 97 || code == 65 { // 'a' / 'A'
+        if selected_task_index(s) is .Some(_) {
+            s.overlay = .ConfirmArchive
+            return .Redraw
+        }
+        return .None
+    }
+
+    // Filter shortcuts matching original Backlog.md
+    if code == 116 || code == 84 { open_filter_popup(mut s, .Type); return .Redraw } // 't'
+    if code == 112 || code == 80 { open_filter_popup(mut s, .Priority); return .Redraw } // 'p'
+    if code == 105 || code == 73 { open_filter_popup(mut s, .Milestone); return .Redraw } // 'i'
+    if s.tab is .Board && (code == 102 || code == 70) { open_filter_popup(mut s, .Labels); return .Redraw } // 'f'
+    if s.tab is .Tasks && (code == 115 || code == 83) { open_filter_popup(mut s, .Status); return .Redraw } // 's'
+    if s.tab is .Tasks && (code == 108 || code == 76) { open_filter_popup(mut s, .Labels); return .Redraw } // 'l'
+
+    if s.tab is .Board {
+        if code == 110 || code == 78 { open_new_task_overlay(mut s); return .Redraw } // 'n'
+        if code == 109 || code == 77 { enter_move_mode(mut s); return .Redraw } // 'm'
+        if code == 72 { // Shift+H toggle hideEmptyColumns
+            s.hide_empty_columns = !s.hide_empty_columns
+            clamp_selection(mut s)
+            s.transient_notice = if s.hide_empty_columns { "Hiding empty columns" } else { "Showing empty columns" }
+            return .Redraw
+        }
+        if (code == 104 || code == terminal.KEY_LEFT) && s.selected_col > 0 {
+            s.selected_col = s.selected_col - 1
+            s.selected_row = 0
+            return .Redraw
+        }
+        if (code == 108 || code == terminal.KEY_RIGHT) && s.selected_col + 1 < visible_board_columns(s).len() {
+            s.selected_col = s.selected_col + 1
+            s.selected_row = 0
+            return .Redraw
+        }
+        if is_enter {
+            if selected_task_index(s) is .Some(_) {
+                s.overlay = .TaskPopup
+                s.detail_scroll = 0
+                return .Redraw
+            }
+            return .None
+        }
+    } else if s.tab is .Tasks {
+        if code == 119 || code == 87 { // 'w' / 'W' questions popup
+            if selected_task_index(s) is .Some(idx) {
+                s.questions_input = ""
+                s.questions_answer_idx = 0
+                for q in s.tasks[idx].questions {
+                    if q.answer is .None {
+                        s.questions_answer_idx = q.index
+                        break
+                    }
+                }
+                s.overlay = .QuestionsPopup
+                return .Redraw
+            }
+            return .None
+        }
+        if is_enter || code == terminal.KEY_RIGHT {
+            s.focus = .Detail
+            return .Redraw
+        }
+        if code == 104 || code == terminal.KEY_LEFT {
+            s.focus = .List
+            return .Redraw
+        }
+    }
+
+    if code == 106 || code == terminal.KEY_DOWN { move_selection_down(mut s); return .Redraw }
+    if code == 107 || code == terminal.KEY_UP { move_selection_up(mut s); return .Redraw }
+    if code == terminal.KEY_PAGE_DOWN {
+        if s.tab is .Tasks && s.focus is .Detail {
+            s.detail_scroll = s.detail_scroll + 8
+        } else {
+            s.selected_row = s.selected_row + 10
+            clamp_selection(mut s)
+        }
+        return .Redraw
+    }
+    if code == terminal.KEY_PAGE_UP {
+        if s.tab is .Tasks && s.focus is .Detail {
+            s.detail_scroll = if s.detail_scroll > 8 { s.detail_scroll - 8 } else { 0u64 }
+        } else {
+            s.selected_row = if s.selected_row > 10 { s.selected_row - 10 } else { 0u64 }
+        }
+        return .Redraw
+    }
+    if code == terminal.KEY_HOME {
+        if s.tab is .Tasks && s.focus is .Detail { s.detail_scroll = 0 } else { s.selected_row = 0 }
+        return .Redraw
+    }
+    if code == terminal.KEY_END {
+        if s.tab is .Tasks && s.focus is .List {
+            let n = current_list_len(s)
+            s.selected_row = if n > 0 { n - 1 } else { 0u64 }
+            s.detail_scroll = 0
+        } else if s.tab is .Board {
+            let n = current_list_len(s)
+            s.selected_row = if n > 0 { n - 1 } else { 0u64 }
+        }
+        return .Redraw
+    }
+    if is_esc {
+        if s.search_query.len() > 0 || s.filter_status.len() > 0 || s.filter_type.len() > 0
+            || s.filter_priority.len() > 0 || s.filter_milestone.len() > 0 || s.filter_label.len() > 0
+            || s.filter_needs_feedback {
+            s.search_query = ""
+            s.filter_status = ""
+            s.filter_type = ""
+            s.filter_priority = ""
+            s.filter_milestone = ""
+            s.filter_label = ""
+            s.filter_needs_feedback = false
+            clamp_selection(mut s)
+            s.transient_notice = "Cleared search filter"
+            return .Redraw
+        }
+        return .Quit
+    }
+    .None
+}
+
+pub fn handle_event(mut s: AppState, ev: terminal.Event, _raw: [u8]) -> tui.Action needs { std.sys.Fs, std.sys.Clock } {
+    match ev {
+        .Mouse { kind, .. } => {
+            if kind == terminal.MOUSE_SCROLL_UP {
+                move_selection_up(mut s)
+                return .Redraw
+            }
+            if kind == terminal.MOUSE_SCROLL_DOWN {
+                move_selection_down(mut s)
+                return .Redraw
+            }
+            .None
+        }
+        .Key { code, mods, .. } => {
+            if (mods & terminal.MOD_CTRL) != 0 && (code == 99 || code == 67) {
+                return .Quit
+            }
+            let is_enter = code == 13 || code == terminal.KEY_ENTER
+            if s.overlay is .ConfirmArchive && (is_enter || code == 121 || code == 89) {
+                archive_selected_disk(mut s)
+                return .Redraw
+            }
+            if (s.overlay is .NewTask || s.overlay is .EditTask) && is_enter {
+                submit_composer_disk(mut s)
+                return .Redraw
+            }
+            if s.overlay is .QuestionsPopup && is_enter {
+                submit_question_disk(mut s)
+                return .Redraw
+            }
+            if s.move_active && (is_enter || code == 109 || code == 77) {
+                commit_move_disk(mut s)
+                return .Redraw
+            }
+            if s.overlay is .None && !s.search_mode && !s.move_active && s.tab is .Board && code == 72 {
+                toggle_hide_empty_columns(mut s)
+                return .Redraw
+            }
+            handle_key_pure(mut s, code)
+        }
+        _ => .None,
+    }
+}
+
+pub fn run_interactive_with(
+    root_dir: str,
+    initial_tab: Tab,
+    initial_search: str,
+    initial_task_id: Option<str>,
+) -> i32 needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let state = load_app_state(root_dir)
+    state.tab = initial_tab
+    state.focus = match initial_tab {
+        .Board => .Board,
+        .Tasks => .List,
+        .Overview => .Board,
+    }
+    state.search_query = initial_search.clone()
+    if initial_task_id is .Some(tid) {
+        let idxs = list_task_indices(state)
+        for ri in 0..idxs.len() {
+            if std.text.eq_ignore_ascii_case(state.tasks[idxs[ri]].id, tid) {
+                state.selected_row = ri
+                state.focus = .Detail
+                state.detail_scroll = 0
+                break
+            }
+        }
+    }
+    let cfg = tui.RunConfig { title: "Backlog.md - ${state.project_name}", alt_screen: true, mouse: true }
+    let rt = tui.Runtime.new<Msg>(100u16, 30u16, .Dark, terminal.Caps { color: .C256, glyphs: .Block, glyph_override: false }, cfg)
+    let wch = terminal.WakeChannel.open()
+    let rx_ch = std.sync.Channel.new<Msg>(64u64)
+    let code = tui.run(mut rt, mut state, cfg, wch, rx_ch, draw_app, handle_msg, handle_event)
+    terminal.WakeChannel.close(move wch)
+    std.sync.Channel.release(move rx_ch)
+    code
+}
+
+pub fn run_interactive(root_dir: str, initial_tab: Tab) -> i32 needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    run_interactive_with(root_dir, initial_tab, "", .None)
+}

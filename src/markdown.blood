@@ -1,0 +1,853 @@
+namespace backlog_blood.markdown
+
+// Backlog.md-compatible Markdown parser & serializer for tasks, documents,
+// decisions, and milestones. Supports structured section markers, numbered
+// checklists (AC & DoD), comments, questions, fenced code block awareness,
+// and revision hashing.
+
+pub fn compute_revision(content: str) -> str {
+    // Fast FNV-1a 64-bit hex revision tag
+    let h: u64 = 14695981039346656037
+    let prime: u64 = 1099511628211
+    for i in 0..content.len() {
+        let b = content.byte(i).to_u64()
+        h = hash_step(h, b, prime)
+    }
+    std.enc.hex_str([
+        ((h >> 56) & 255).to_u8(),
+        ((h >> 48) & 255).to_u8(),
+        ((h >> 40) & 255).to_u8(),
+        ((h >> 32) & 255).to_u8(),
+        ((h >> 24) & 255).to_u8(),
+        ((h >> 16) & 255).to_u8(),
+        ((h >> 8) & 255).to_u8(),
+        (h & 255).to_u8(),
+    ])
+}
+
+@overflow(wrap)
+priv fn hash_step(h: u64, b: u64, prime: u64) -> u64 {
+    (h ^ b) * prime
+}
+
+priv fn is_fence_line(line: view str) -> Option<(u8, u64)> {
+    let sp = backlog_blood.yaml_fm.leading_spaces(line)
+    if sp > 3 || sp >= line.len() { return .None }
+    let ch = line.byte(sp)
+    if ch != 96 && ch != 126 { return .None }
+    let run = loop (i: u64 = sp) {
+        if i >= line.len() { break i - sp }
+        if line.byte(i) == ch { continue(i + 1) }
+        break i - sp
+    }
+    if run < 3 { return .None }
+    .Some((ch, run))
+}
+
+priv fn closes_fence(line: view str, ch: u8, min_run: u64) -> bool {
+    let sp = backlog_blood.yaml_fm.leading_spaces(line)
+    if sp > 3 || sp >= line.len() { return false }
+    if line.byte(sp) != ch { return false }
+    let run = loop (i: u64 = sp) {
+        if i >= line.len() { break i - sp }
+        if line.byte(i) == ch { continue(i + 1) }
+        break i - sp
+    }
+    if run < min_run { return false }
+    let rest = backlog_blood.yaml_fm.trim_ascii(line[sp + run..line.len()])
+    rest.len() == 0
+}
+
+priv fn strip_section_markers(body: str, marker_id: str) -> str {
+    let begin_tag = "<!-- SECTION:${marker_id}:BEGIN -->"
+    let end_tag = "<!-- SECTION:${marker_id}:END -->"
+    let lines = body.lines()
+    let out = std.bytes.Bytes.with_capacity(body.len())
+    let found_begin = false
+    let inside = false
+    for i in 0..lines.len() {
+        let lt = backlog_blood.yaml_fm.trim_ascii(backlog_blood.yaml_fm.trim_cr(lines[i][0..lines[i].len()]))
+        if lt == begin_tag {
+            found_begin = true
+            inside = true
+            continue
+        }
+        if lt == end_tag {
+            inside = false
+            continue
+        }
+        if found_begin && !inside { continue }
+        if !found_begin && lt.starts_with("<!--") && lt.ends_with("-->") { continue }
+        if out.len() > 0 { out.push_byte(10) }
+        out.push_str(backlog_blood.yaml_fm.trim_cr(lines[i][0..lines[i].len()]).to_owned())
+    }
+    if found_begin {
+        return (try { out.to_str()? } catch { _ => body.clone() }).trim()
+    }
+    body.trim()
+}
+
+pub fn extract_section(raw_content: str, heading: str, marker_id: str) -> Option<str> {
+    let target_h = "## ${heading}"
+    let target_low = std.text.ascii_lower_str(target_h)
+    let lines = raw_content.lines()
+    let n = lines.len()
+    let fence_ch: u8 = 0
+    let fence_len: u64 = 0
+    let start_line: Option<u64> = .None
+    let end_line: u64 = n
+
+    for i in 0..n {
+        let lv = backlog_blood.yaml_fm.trim_cr(lines[i][0..lines[i].len()])
+        if fence_len > 0 {
+            if closes_fence(lv, fence_ch, fence_len) {
+                fence_len = 0
+            }
+            continue
+        }
+        match is_fence_line(lv) {
+            .Some((ch, fl)) => {
+                fence_ch = ch
+                fence_len = fl
+                continue
+            }
+            .None => {}
+        }
+        let lt = backlog_blood.yaml_fm.trim_ascii(lv)
+        if lt.len() >= 3 && lt.byte(0) == 35 && lt.byte(1) == 35 && lt.byte(2) == 32 {
+            let low = std.text.ascii_lower_str(lt.to_owned())
+            match start_line {
+                .None => {
+                    if low == target_low {
+                        start_line = .Some(i + 1)
+                    }
+                }
+                .Some(_) => {
+                    end_line = i
+                    break
+                }
+            }
+        }
+    }
+
+    match start_line {
+        .None => .None,
+        .Some(sl) => {
+            let buf = std.bytes.Bytes.new()
+            for j in sl..end_line {
+                if buf.len() > 0 { buf.push_byte(10) }
+                buf.push_str(backlog_blood.yaml_fm.trim_cr(lines[j][0..lines[j].len()]).to_owned())
+            }
+            let text = try { buf.to_str()? } catch { _ => "" }
+            let cleaned = strip_section_markers(text, marker_id)
+            .Some(cleaned)
+        }
+    }
+}
+
+priv fn parse_checklist_line(line: view str, fallback_idx: u64) -> Option<backlog_blood.types.AcceptanceCriterion> {
+    let t = backlog_blood.yaml_fm.trim_ascii(backlog_blood.yaml_fm.trim_cr(line))
+    if t.len() < 6 { return .None }
+    if !(t.starts_with("- [ ] ") || t.starts_with("- [x] ") || t.starts_with("- [X] ")
+        || t.starts_with("* [ ] ") || t.starts_with("* [x] ") || t.starts_with("* [X] ")) {
+        return .None
+    }
+    let checked = t.byte(3) == 120 || t.byte(3) == 88
+    let rest = backlog_blood.yaml_fm.trim_ascii(t[6..t.len()])
+    // Strip optional leading `#N ` index
+    if rest.len() >= 2 && rest.byte(0) == 35 {
+        let num_end = loop (k: u64 = 1) {
+            if k >= rest.len() { break k }
+            let b = rest.byte(k)
+            if b >= 48 && b <= 57 { continue(k + 1) }
+            break k
+        }
+        if num_end > 1 && num_end < rest.len() && rest.byte(num_end) == 32 {
+            let idx = try { std.num.parse_u64(rest[1..num_end])? } catch { _ => fallback_idx }
+            let text = backlog_blood.yaml_fm.trim_ascii(rest[num_end + 1..rest.len()]).to_owned()
+            return .Some(backlog_blood.types.AcceptanceCriterion { index: idx, text: text, checked: checked })
+        }
+    }
+    .Some(backlog_blood.types.AcceptanceCriterion { index: fallback_idx, text: rest.to_owned(), checked: checked })
+}
+
+pub fn parse_checklist_section(raw_content: str, heading: str, begin_marker: str, end_marker: str) -> Vec<backlog_blood.types.AcceptanceCriterion> {
+    let items: Vec<backlog_blood.types.AcceptanceCriterion> = []
+    let lines = raw_content.lines()
+    // Prefer explicit BEGIN..END marker block
+    let found_marker = false
+    let in_marker = false
+    for i in 0..lines.len() {
+        let lt = backlog_blood.yaml_fm.trim_ascii(backlog_blood.yaml_fm.trim_cr(lines[i][0..lines[i].len()]))
+        if lt == begin_marker {
+            found_marker = true
+            in_marker = true
+            continue
+        }
+        if lt == end_marker {
+            in_marker = false
+            continue
+        }
+        if in_marker {
+            if parse_checklist_line(lt, items.len() + 1) is .Some(item) {
+                items.push(item)
+            }
+        }
+    }
+    if found_marker { return items }
+    // Fallback to scanning under heading
+    match extract_section(raw_content, heading, "") {
+        .Some(sec) => {
+            let slines = sec.lines()
+            for sl in slines {
+                if parse_checklist_line(sl[0..sl.len()], items.len() + 1) is .Some(item) {
+                    items.push(item)
+                }
+            }
+        }
+        .None => {}
+    }
+    items
+}
+
+pub fn parse_comments_section(raw_content: str) -> Vec<backlog_blood.types.TaskComment> {
+    let comments: Vec<backlog_blood.types.TaskComment> = []
+    let lines = raw_content.lines()
+    let in_comment = false
+    let cur_author: Option<str> = .None
+    let cur_date = ""
+    let cur_body = std.bytes.Bytes.new()
+    let in_meta = false
+
+    for i in 0..lines.len() {
+        let lv = backlog_blood.yaml_fm.trim_cr(lines[i][0..lines[i].len()])
+        let lt = backlog_blood.yaml_fm.trim_ascii(lv)
+        if lt == "<!-- COMMENT:BEGIN -->" {
+            in_comment = true
+            in_meta = true
+            cur_author = .None
+            cur_date = ""
+            cur_body.clear()
+            continue
+        }
+        if lt == "<!-- COMMENT:END -->" && in_comment {
+            let body_s = (try { cur_body.to_str()? } catch { _ => "" }).trim()
+            comments.push(backlog_blood.types.TaskComment {
+                index: comments.len() + 1,
+                body: body_s,
+                created_date: cur_date.clone(),
+                author: cur_author.clone(),
+            })
+            in_comment = false
+            continue
+        }
+        if in_comment {
+            if in_meta && lt == "---" {
+                in_meta = false
+                continue
+            }
+            if in_meta {
+                if lt.starts_with("author:") {
+                    cur_author = .Some(backlog_blood.yaml_fm.unquote_scalar(lt[7..lt.len()]))
+                } else if lt.starts_with("date:") {
+                    cur_date = backlog_blood.yaml_fm.unquote_scalar(lt[5..lt.len()])
+                } else if lt.starts_with("created_date:") {
+                    cur_date = backlog_blood.yaml_fm.unquote_scalar(lt[13..lt.len()])
+                }
+            } else {
+                if cur_body.len() > 0 { cur_body.push_byte(10) }
+                cur_body.push_str(lv.to_owned())
+            }
+        }
+    }
+    comments
+}
+
+pub fn parse_questions_section(raw_content: str) -> Vec<backlog_blood.types.TaskQuestion> {
+    let out: Vec<backlog_blood.types.TaskQuestion> = []
+    let lines = raw_content.lines()
+    let in_qsec = false
+    let found_marker = false
+    let body_buf = std.bytes.Bytes.new()
+    for i in 0..lines.len() {
+        let lv = backlog_blood.yaml_fm.trim_cr(lines[i][0..lines[i].len()])
+        let lt = backlog_blood.yaml_fm.trim_ascii(lv)
+        if lt == "<!-- QUESTIONS:BEGIN -->" {
+            found_marker = true
+            in_qsec = true
+            continue
+        }
+        if lt == "<!-- QUESTIONS:END -->" {
+            in_qsec = false
+            continue
+        }
+        if in_qsec {
+            if body_buf.len() > 0 { body_buf.push_byte(10) }
+            body_buf.push_str(lv.to_owned())
+        }
+    }
+    let sec_text = if found_marker {
+        try { body_buf.to_str()? } catch { _ => "" }
+    } else {
+        extract_section(raw_content, "Questions & answers", "QUESTIONS") ?? ""
+    }
+    if sec_text.trim().len() == 0 { return out }
+
+    let slines = sec_text.lines()
+    let cur_idx: u64 = 0
+    let cur_q_date = ""
+    let cur_q_author: Option<str> = .None
+    let cur_q_body = std.bytes.Bytes.new()
+    let cur_a_date = ""
+    let cur_a_author: Option<str> = .None
+    let cur_a_body = std.bytes.Bytes.new()
+    let has_answer = false
+    let in_answer = false
+    let cur_decision: Option<str> = .None
+    let cur_pending: Option<str> = .None
+    let cur_promo: Option<str> = .None
+
+    let si: u64 = 0
+    while si <= slines.len() {
+        let is_end = si == slines.len()
+        let lv: view str = if is_end { ""[0..0] } else { backlog_blood.yaml_fm.trim_cr(slines[si][0..slines[si].len()]) }
+        let lt = backlog_blood.yaml_fm.trim_ascii(lv)
+        let is_new_q = !is_end && lt.starts_with("### Q")
+        if (is_end || is_new_q) && cur_idx > 0 {
+            let qb = (try { cur_q_body.to_str()? } catch { _ => "" }).trim()
+            let ans: Option<backlog_blood.types.TaskQuestionMessage> = if has_answer {
+                let ab = (try { cur_a_body.to_str()? } catch { _ => "" }).trim()
+                .Some(backlog_blood.types.TaskQuestionMessage {
+                    body: ab,
+                    created_date: cur_a_date.clone(),
+                    author: cur_a_author.clone(),
+                })
+            } else { .None }
+            out.push(backlog_blood.types.TaskQuestion {
+                index: cur_idx,
+                body: qb,
+                created_date: cur_q_date.clone(),
+                author: cur_q_author.clone(),
+                answer: ans,
+                promotion_id: cur_promo.clone(),
+                decision_id: cur_decision.clone(),
+                pending_decision_id: cur_pending.clone(),
+            })
+            cur_idx = 0
+            cur_q_date = ""
+            cur_q_author = .None
+            cur_q_body.clear()
+            cur_a_date = ""
+            cur_a_author = .None
+            cur_a_body.clear()
+            has_answer = false
+            in_answer = false
+            cur_decision = .None
+            cur_pending = .None
+            cur_promo = .None
+        }
+        if is_end { break }
+        if is_new_q {
+            let num_s = lt[5..lt.len()].trim()
+            cur_idx = try { std.num.parse_u64(num_s)? } catch { _ => out.len() + 1 }
+        } else if lt.starts_with("Asked ") {
+            let meta = lt[6..lt.len()].clone()
+            match try { meta.find(" by ")? } {
+                .Ok(bp) => {
+                    cur_q_date = meta[0..bp].trim()
+                    cur_q_author = .Some(meta[bp + 4..meta.len()].trim())
+                }
+                .Err(_) => {
+                    cur_q_date = meta.trim()
+                    cur_q_author = .None
+                }
+            }
+            in_answer = false
+        } else if lt.starts_with("Answered ") {
+            let meta = lt[9..lt.len()].clone()
+            match try { meta.find(" by ")? } {
+                .Ok(bp) => {
+                    cur_a_date = meta[0..bp].trim()
+                    cur_a_author = .Some(meta[bp + 4..meta.len()].trim())
+                }
+                .Err(_) => {
+                    cur_a_date = meta.trim()
+                    cur_a_author = .None
+                }
+            }
+            has_answer = true
+            in_answer = true
+        } else if lt.starts_with("Decision: ") {
+            let drest = lt[10..lt.len()].clone()
+            match try { drest.find(" <!-- promotion: ")? } {
+                .Ok(pp) => {
+                    cur_decision = .Some(drest[0..pp].trim())
+                    let ptail = drest[pp + 17..drest.len()].clone()
+                    cur_promo = .Some(ptail.replace(" -->", "").trim())
+                }
+                .Err(_) => {
+                    cur_decision = .Some(drest.trim())
+                }
+            }
+        } else if lt.starts_with("Promoting to: ") {
+            let drest = lt[14..lt.len()].clone()
+            cur_pending = .Some(drest.trim())
+        } else if lt.starts_with(">") {
+            let qline = if lt.starts_with("> ") { lt[2..lt.len()].clone() }
+                else if lt.len() > 1 { lt[1..lt.len()].clone() }
+                else { "" }
+            if in_answer {
+                if cur_a_body.len() > 0 { cur_a_body.push_byte(10) }
+                cur_a_body.push_str(qline)
+            } else {
+                if cur_q_body.len() > 0 { cur_q_body.push_byte(10) }
+                cur_q_body.push_str(qline)
+            }
+        }
+        si = si + 1
+    }
+    out
+}
+
+pub fn normalize_priority(p: Option<str>) -> Option<str> {
+    match p {
+        .None => .None,
+        .Some(v) => {
+            let low = std.text.ascii_lower_str(v.trim())
+            if low.len() == 0 { .None }
+            else { .Some(low) }
+        }
+    }
+}
+
+priv fn is_known_task_key(key: str) -> bool {
+    key == "id" || key == "title" || key == "status" || key == "assignee"
+        || key == "reporter" || key == "created_date" || key == "updated_date"
+        || key == "due_date" || key == "labels" || key == "milestone"
+        || key == "dependencies" || key == "references" || key == "documentation"
+        || key == "modified_files" || key == "parent_task_id" || key == "subtasks"
+        || key == "priority" || key == "type" || key == "project" || key == "ordinal"
+        || key == "onStatusChange"
+}
+
+pub fn parse_task(content: str) -> backlog_blood.types.Task {
+    let fm = backlog_blood.yaml_fm.split_frontmatter(content)
+    let entries = fm.entries.view_of()
+    let raw_content = fm.body.clone()
+
+    let unknown: Vec<backlog_blood.types.KvEntry> = []
+    for e in entries {
+        if !is_known_task_key(e.key) {
+            unknown.push(e.clone())
+        }
+    }
+
+    let id = backlog_blood.yaml_fm.kv_get_scalar(entries, "id") ?? ""
+    let title = backlog_blood.yaml_fm.kv_get_scalar(entries, "title") ?? ""
+    let status = backlog_blood.yaml_fm.kv_get_scalar(entries, "status") ?? ""
+    let assignee = backlog_blood.yaml_fm.kv_get_list(entries, "assignee")
+    let reporter = backlog_blood.yaml_fm.kv_get_scalar(entries, "reporter")
+    let created_date = backlog_blood.yaml_fm.kv_get_scalar(entries, "created_date") ?? ""
+    let updated_date = backlog_blood.yaml_fm.kv_get_scalar(entries, "updated_date")
+    let due_date = backlog_blood.yaml_fm.kv_get_scalar(entries, "due_date")
+    let labels = backlog_blood.yaml_fm.kv_get_list(entries, "labels")
+    let milestone = backlog_blood.yaml_fm.kv_get_scalar(entries, "milestone")
+    let dependencies = backlog_blood.yaml_fm.kv_get_list(entries, "dependencies")
+    let references = backlog_blood.yaml_fm.kv_get_list(entries, "references")
+    let documentation = backlog_blood.yaml_fm.kv_get_list(entries, "documentation")
+    let modified_files = backlog_blood.yaml_fm.kv_get_list(entries, "modified_files")
+    let parent_task_id = backlog_blood.yaml_fm.kv_get_scalar(entries, "parent_task_id")
+    let subtasks = backlog_blood.yaml_fm.kv_get_list(entries, "subtasks")
+    let priority = normalize_priority(backlog_blood.yaml_fm.kv_get_scalar(entries, "priority"))
+    let task_type = backlog_blood.yaml_fm.kv_get_scalar(entries, "type")
+    let project = backlog_blood.yaml_fm.kv_get_scalar(entries, "project")
+    let ordinal: Option<i64> = match backlog_blood.yaml_fm.kv_get_scalar(entries, "ordinal") {
+        .Some(os) => backlog_blood.yaml_fm.parse_i64_opt(os),
+        .None => .None,
+    }
+    let on_status_change = backlog_blood.yaml_fm.kv_get_scalar(entries, "onStatusChange")
+
+    let ac = parse_checklist_section(raw_content, "Acceptance Criteria", "<!-- AC:BEGIN -->", "<!-- AC:END -->")
+    let dod = parse_checklist_section(raw_content, "Definition of Done", "<!-- DOD:BEGIN -->", "<!-- DOD:END -->")
+    let description = extract_section(raw_content, "Description", "DESCRIPTION") ?? ""
+    let plan = extract_section(raw_content, "Implementation Plan", "PLAN")
+    let notes = extract_section(raw_content, "Implementation Notes", "NOTES")
+    let final_summary = extract_section(raw_content, "Final Summary", "FINAL_SUMMARY")
+    let comments = parse_comments_section(raw_content)
+    let questions = parse_questions_section(raw_content)
+
+    backlog_blood.types.Task {
+        id: id,
+        title: title,
+        status: status,
+        assignee: assignee,
+        reporter: reporter,
+        created_date: created_date,
+        updated_date: updated_date,
+        due_date: due_date,
+        labels: labels,
+        milestone: milestone,
+        dependencies: dependencies,
+        references: references,
+        documentation: documentation,
+        modified_files: modified_files,
+        raw_content: raw_content,
+        description: description,
+        implementation_plan: plan,
+        implementation_notes: notes,
+        final_summary: final_summary,
+        acceptance_criteria: ac,
+        definition_of_done: dod,
+        comments: comments,
+        questions: questions,
+        parent_task_id: parent_task_id,
+        subtasks: subtasks,
+        priority: priority,
+        task_type: task_type,
+        project: project,
+        ordinal: ordinal,
+        revision: compute_revision(content),
+        on_status_change: on_status_change,
+        unknown_frontmatter: unknown,
+    }
+}
+
+pub fn serialize_task(t: backlog_blood.types.Task) -> str {
+    let out = std.bytes.Bytes.with_capacity(512 + t.description.len())
+    out.push_str("---\n")
+    backlog_blood.yaml_fm.push_yaml_field(mut out, "id", t.id)
+    backlog_blood.yaml_fm.push_yaml_field(mut out, "title", t.title)
+    backlog_blood.yaml_fm.push_yaml_field(mut out, "status", t.status)
+    backlog_blood.yaml_fm.push_yaml_list_field(mut out, "assignee", t.assignee.view_of(), true)
+    if t.reporter is .Some(rep) {
+        backlog_blood.yaml_fm.push_yaml_field(mut out, "reporter", rep)
+    }
+    backlog_blood.yaml_fm.push_yaml_quoted_field(mut out, "created_date", t.created_date)
+    if t.updated_date is .Some(upd) {
+        backlog_blood.yaml_fm.push_yaml_quoted_field(mut out, "updated_date", upd)
+    }
+    if t.due_date is .Some(due) {
+        backlog_blood.yaml_fm.push_yaml_quoted_field(mut out, "due_date", due)
+    }
+    backlog_blood.yaml_fm.push_yaml_list_field(mut out, "labels", t.labels.view_of(), true)
+    if t.milestone is .Some(ms) {
+        backlog_blood.yaml_fm.push_yaml_field(mut out, "milestone", ms)
+    }
+    backlog_blood.yaml_fm.push_yaml_list_field(mut out, "dependencies", t.dependencies.view_of(), true)
+    if t.references.len() > 0 {
+        backlog_blood.yaml_fm.push_yaml_list_field(mut out, "references", t.references.view_of(), false)
+    }
+    if t.documentation.len() > 0 {
+        backlog_blood.yaml_fm.push_yaml_list_field(mut out, "documentation", t.documentation.view_of(), false)
+    }
+    if t.modified_files.len() > 0 {
+        backlog_blood.yaml_fm.push_yaml_list_field(mut out, "modified_files", t.modified_files.view_of(), false)
+    }
+    if t.parent_task_id is .Some(pid) {
+        backlog_blood.yaml_fm.push_yaml_field(mut out, "parent_task_id", pid)
+    }
+    if t.subtasks.len() > 0 {
+        backlog_blood.yaml_fm.push_yaml_list_field(mut out, "subtasks", t.subtasks.view_of(), false)
+    }
+    if t.priority is .Some(pr) {
+        backlog_blood.yaml_fm.push_yaml_field(mut out, "priority", pr)
+    }
+    if t.task_type is .Some(ty) {
+        backlog_blood.yaml_fm.push_yaml_field(mut out, "type", ty)
+    }
+    if t.project is .Some(pj) {
+        backlog_blood.yaml_fm.push_yaml_field(mut out, "project", pj)
+    }
+    if t.ordinal is .Some(ord) {
+        out.push_str("ordinal: ")
+        out.push_i64(ord)
+        out.push_byte(10)
+    }
+    if t.on_status_change is .Some(cb) {
+        backlog_blood.yaml_fm.push_yaml_field(mut out, "onStatusChange", cb)
+    }
+    for e in t.unknown_frontmatter {
+        out.push_str(e.key)
+        out.push_str(": ")
+        out.push_str(e.raw_lines)
+        out.push_byte(10)
+    }
+    out.push_str("---\n\n")
+
+    // Description
+    out.push_str("## Description\n\n<!-- SECTION:DESCRIPTION:BEGIN -->\n")
+    out.push_str(t.description.trim())
+    out.push_str("\n<!-- SECTION:DESCRIPTION:END -->\n")
+
+    // Acceptance Criteria
+    if t.acceptance_criteria.len() > 0 {
+        out.push_str("\n## Acceptance Criteria\n<!-- AC:BEGIN -->\n")
+        for i in 0..t.acceptance_criteria.len() {
+            let item = t.acceptance_criteria[i].clone()
+            out.push_str(if item.checked { "- [x] #" } else { "- [ ] #" })
+            out.push_u64(if item.index > 0 { item.index } else { i + 1 })
+            out.push_byte(32)
+            out.push_str(item.text)
+            out.push_byte(10)
+        }
+        out.push_str("<!-- AC:END -->\n")
+    }
+
+    // Definition of Done
+    if t.definition_of_done.len() > 0 {
+        out.push_str("\n## Definition of Done\n<!-- DOD:BEGIN -->\n")
+        for i in 0..t.definition_of_done.len() {
+            let item = t.definition_of_done[i].clone()
+            out.push_str(if item.checked { "- [x] #" } else { "- [ ] #" })
+            out.push_u64(if item.index > 0 { item.index } else { i + 1 })
+            out.push_byte(32)
+            out.push_str(item.text)
+            out.push_byte(10)
+        }
+        out.push_str("<!-- DOD:END -->\n")
+    }
+
+    // Implementation Plan
+    if t.implementation_plan is .Some(plan) {
+        let p = plan.trim()
+        if p.len() > 0 {
+            out.push_str("\n## Implementation Plan\n\n<!-- SECTION:PLAN:BEGIN -->\n")
+            out.push_str(p)
+            out.push_str("\n<!-- SECTION:PLAN:END -->\n")
+        }
+    }
+
+    // Implementation Notes
+    if t.implementation_notes is .Some(notes) {
+        let n = notes.trim()
+        if n.len() > 0 {
+            out.push_str("\n## Implementation Notes\n\n<!-- SECTION:NOTES:BEGIN -->\n")
+            out.push_str(n)
+            out.push_str("\n<!-- SECTION:NOTES:END -->\n")
+        }
+    }
+
+    // Comments
+    if t.comments.len() > 0 {
+        out.push_str("\n## Comments\n<!-- COMMENTS:BEGIN -->\n")
+        for c in t.comments {
+            out.push_str("<!-- COMMENT:BEGIN -->\n")
+            if c.author is .Some(a) {
+                out.push_str("author: ")
+                out.push_str(a)
+                out.push_byte(10)
+            }
+            if c.created_date.len() > 0 {
+                out.push_str("date: ")
+                out.push_str(c.created_date)
+                out.push_byte(10)
+            }
+            out.push_str("---\n")
+            out.push_str(c.body)
+            out.push_str("\n<!-- COMMENT:END -->\n")
+        }
+        out.push_str("<!-- COMMENTS:END -->\n")
+    }
+
+    // Final Summary
+    if t.final_summary is .Some(fs) {
+        let f = fs.trim()
+        if f.len() > 0 {
+            out.push_str("\n## Final Summary\n\n<!-- SECTION:FINAL_SUMMARY:BEGIN -->\n")
+            out.push_str(f)
+            out.push_str("\n<!-- SECTION:FINAL_SUMMARY:END -->\n")
+        }
+    }
+
+    // Questions & answers
+    if t.questions.len() > 0 {
+        out.push_str("\n## Questions & answers\n\n<!-- QUESTIONS:BEGIN -->\n")
+        for qi in 0..t.questions.len() {
+            let q = t.questions[qi]
+            if qi > 0 { out.push_byte(10) }
+            out.push_str("### Q${std.text.show(q.index)}\n\n")
+            out.push_str("Asked ${q.created_date}")
+            if q.author is .Some(a) {
+                if a.len() > 0 { out.push_str(" by ${a}") }
+            }
+            out.push_str("\n\n")
+            for bl in q.body.lines() {
+                if bl.len() == 0 { out.push_str(">\n") }
+                else { out.push_str("> ${bl}\n") }
+            }
+            if q.answer is .Some(ans) {
+                out.push_str("\nAnswered ${ans.created_date}")
+                if ans.author is .Some(a) {
+                    if a.len() > 0 { out.push_str(" by ${a}") }
+                }
+                out.push_str("\n\n")
+                for bl in ans.body.lines() {
+                    if bl.len() == 0 { out.push_str(">\n") }
+                    else { out.push_str("> ${bl}\n") }
+                }
+            }
+            if q.decision_id is .Some(did) {
+                out.push_str("\nDecision: ${did}")
+                if q.promotion_id is .Some(pid) {
+                    out.push_str(" <!-- promotion: ${pid} -->")
+                }
+                out.push_byte(10)
+            } else if q.pending_decision_id is .Some(pdid) {
+                out.push_str("\nPromoting to: ${pdid}")
+                if q.promotion_id is .Some(pid) {
+                    out.push_str(" <!-- promotion: ${pid} -->")
+                }
+                out.push_byte(10)
+            }
+        }
+        out.push_str("<!-- QUESTIONS:END -->\n")
+    }
+
+    try { out.to_str()? } catch { _ => "" }
+}
+
+pub fn parse_decision(content: str) -> backlog_blood.types.Decision {
+    let fm = backlog_blood.yaml_fm.split_frontmatter(content)
+    let entries = fm.entries.view_of()
+    let raw = fm.body.clone()
+    backlog_blood.types.Decision {
+        id: backlog_blood.yaml_fm.kv_get_scalar(entries, "id") ?? "",
+        title: backlog_blood.yaml_fm.kv_get_scalar(entries, "title") ?? "",
+        date: backlog_blood.yaml_fm.kv_get_scalar(entries, "date") ?? "",
+        updated_date: backlog_blood.yaml_fm.kv_get_scalar(entries, "updated_date"),
+        status: backlog_blood.yaml_fm.kv_get_scalar(entries, "status") ?? "proposed",
+        superseded_by: backlog_blood.yaml_fm.kv_get_scalar(entries, "superseded_by"),
+        source_question: backlog_blood.yaml_fm.kv_get_scalar(entries, "source_question"),
+        promotion_id: backlog_blood.yaml_fm.kv_get_scalar(entries, "answer_promotion"),
+        context: extract_section(raw, "Context", "CONTEXT") ?? "",
+        decision: extract_section(raw, "Decision", "DECISION") ?? "",
+        consequences: extract_section(raw, "Consequences", "CONSEQUENCES") ?? "",
+        alternatives: extract_section(raw, "Alternatives", "ALTERNATIVES"),
+        raw_content: raw,
+    }
+}
+
+pub fn serialize_decision(d: backlog_blood.types.Decision) -> str {
+    let out = std.bytes.Bytes.with_capacity(256 + d.raw_content.len())
+    out.push_str("---\n")
+    backlog_blood.yaml_fm.push_yaml_field(mut out, "id", d.id)
+    backlog_blood.yaml_fm.push_yaml_field(mut out, "title", d.title)
+    backlog_blood.yaml_fm.push_yaml_quoted_field(mut out, "date", d.date)
+    backlog_blood.yaml_fm.push_yaml_field(mut out, "status", d.status)
+    if d.updated_date is .Some(upd) {
+        backlog_blood.yaml_fm.push_yaml_quoted_field(mut out, "updated_date", upd)
+    }
+    if d.superseded_by is .Some(sb) {
+        backlog_blood.yaml_fm.push_yaml_field(mut out, "superseded_by", sb)
+    }
+    out.push_str("---\n\n")
+    out.push_str("## Context\n\n")
+    out.push_str(d.context.trim())
+    out.push_str("\n\n## Decision\n\n")
+    out.push_str(d.decision.trim())
+    out.push_str("\n\n## Consequences\n\n")
+    out.push_str(d.consequences.trim())
+    out.push_byte(10)
+    if d.alternatives is .Some(alt) {
+        let a = alt.trim()
+        if a.len() > 0 {
+            out.push_str("\n## Alternatives\n\n")
+            out.push_str(a)
+            out.push_byte(10)
+        }
+    }
+    try { out.to_str()? } catch { _ => "" }
+}
+
+priv fn infer_heading_title(raw: str) -> str {
+    let lines = raw.lines()
+    for l in lines {
+        let t = backlog_blood.yaml_fm.trim_ascii(backlog_blood.yaml_fm.trim_cr(l[0..l.len()]))
+        if t.starts_with("# ") {
+            return t[2..t.len()].trim()
+        }
+    }
+    "Document"
+}
+
+pub fn parse_document(content: str, rel_path: str) -> backlog_blood.types.Document {
+    let fm = backlog_blood.yaml_fm.split_frontmatter(content)
+    if !fm.has_frontmatter {
+        return backlog_blood.types.Document {
+            id: rel_path.clone(),
+            title: infer_heading_title(fm.body),
+            doc_type: "other",
+            created_date: "",
+            raw_content: fm.body,
+            path: .Some(rel_path.clone()),
+        }
+    }
+    let entries = fm.entries.view_of()
+    let id = backlog_blood.yaml_fm.kv_get_scalar(entries, "id") ?? ""
+    if id.len() == 0 {
+        let title = backlog_blood.yaml_fm.kv_get_scalar(entries, "title") ?? infer_heading_title(fm.body)
+        return backlog_blood.types.Document {
+            id: rel_path.clone(),
+            title: title,
+            doc_type: "other",
+            created_date: "",
+            raw_content: fm.body,
+            path: .Some(rel_path.clone()),
+        }
+    }
+    backlog_blood.types.Document {
+        id: id,
+        title: backlog_blood.yaml_fm.kv_get_scalar(entries, "title") ?? "",
+        doc_type: backlog_blood.yaml_fm.kv_get_scalar(entries, "type") ?? "other",
+        created_date: backlog_blood.yaml_fm.kv_get_scalar(entries, "created_date") ?? "",
+        updated_date: backlog_blood.yaml_fm.kv_get_scalar(entries, "updated_date"),
+        raw_content: fm.body,
+        tags: backlog_blood.yaml_fm.kv_get_list(entries, "tags"),
+        path: .Some(rel_path.clone()),
+    }
+}
+
+pub fn serialize_document(d: backlog_blood.types.Document) -> str {
+    let out = std.bytes.Bytes.with_capacity(256 + d.raw_content.len())
+    out.push_str("---\n")
+    backlog_blood.yaml_fm.push_yaml_field(mut out, "id", d.id)
+    backlog_blood.yaml_fm.push_yaml_field(mut out, "title", d.title)
+    backlog_blood.yaml_fm.push_yaml_field(mut out, "type", d.doc_type)
+    backlog_blood.yaml_fm.push_yaml_quoted_field(mut out, "created_date", d.created_date)
+    if d.updated_date is .Some(upd) {
+        backlog_blood.yaml_fm.push_yaml_quoted_field(mut out, "updated_date", upd)
+    }
+    if d.tags.len() > 0 {
+        backlog_blood.yaml_fm.push_yaml_list_field(mut out, "tags", d.tags.view_of(), false)
+    }
+    out.push_str("---\n\n")
+    out.push_str(d.raw_content.trim())
+    out.push_byte(10)
+    try { out.to_str()? } catch { _ => "" }
+}
+
+pub fn parse_milestone(content: str) -> backlog_blood.types.Milestone {
+    let fm = backlog_blood.yaml_fm.split_frontmatter(content)
+    let entries = fm.entries.view_of()
+    backlog_blood.types.Milestone {
+        id: backlog_blood.yaml_fm.kv_get_scalar(entries, "id") ?? "",
+        title: backlog_blood.yaml_fm.kv_get_scalar(entries, "title") ?? "",
+        due_date: backlog_blood.yaml_fm.kv_get_scalar(entries, "due_date"),
+        description: extract_section(fm.body, "Description", "DESCRIPTION") ?? fm.body.trim(),
+        raw_content: fm.body,
+    }
+}
+
+pub fn serialize_milestone(m: backlog_blood.types.Milestone) -> str {
+    let out = std.bytes.Bytes.with_capacity(128 + m.description.len())
+    out.push_str("---\n")
+    backlog_blood.yaml_fm.push_yaml_field(mut out, "id", m.id)
+    backlog_blood.yaml_fm.push_yaml_field(mut out, "title", m.title)
+    if m.due_date is .Some(due) {
+        backlog_blood.yaml_fm.push_yaml_quoted_field(mut out, "due_date", due)
+    }
+    out.push_str("---\n\n## Description\n\n")
+    out.push_str(m.description.trim())
+    out.push_byte(10)
+    try { out.to_str()? } catch { _ => "" }
+}
